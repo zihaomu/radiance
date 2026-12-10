@@ -3960,7 +3960,7 @@ static void dspark_walk_case(const Plugin& pl) {
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
                               int kvq = 0, bool rot = false, int nq = 12) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4"
-                          : kvq == 3 ? "i8" : "fp8kv";
+                          : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : "fp8kv";
     const std::string geometry = nq == 8 ? "h256_gqa8_bs4_" : "h256_gqa12_";
     const std::string fold = (rot ? "attn_decode_ghq_" : "attn_decode_gq_") + geometry + kvs;
     const std::string pair = "attn_decode_" + geometry + kvs;
@@ -3989,10 +3989,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     std::vector<uint16_t> hq((size_t)(S * nq * hd)), hqg((size_t)(S * nq * 2 * hd));
     for (auto& x : hq)  x = h_to_bf16(rnd(2.0f));
     for (auto& x : hqg) x = h_to_bf16(rnd(6.0f));
-    /* A token's row in a page: 2 * head_dim elements, the v4 layouts' 25 / 22 * head_dim / 16
-     * bytes, or the i8 layout's 2 * head_dim + 4 (rad_kv_row_elems). */
-    const int64_t rowb = kvq == 3 ? 2 * hd + 4 : kvq == 2 ? 22 * hd / 16 : kvq == 1 ? 25 * hd / 16
-                                                                                      : 2 * hd;
+    const int64_t rowb = kvq_row_bytes(hd, kvq);
     const size_t cbytes = (size_t)(nb * nkv * bs * rowb) * (bf16 ? 2 : 1);
     std::vector<uint8_t> hc(cbytes);
     if (bf16) {
@@ -4000,6 +3997,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
             const uint16_t h = h_to_bf16(rnd(3.0f));
             std::memcpy(&hc[i], &h, 2);
         }
+    } else if (kvq == 4) {
+        kvq_fill_rows(hc, (int64_t)hc.size(), rowb, hd, kvq);
     } else {
         for (auto& x : hc) {
             x = (uint8_t)(rnd(128.0f) + 128.0f);
@@ -4055,7 +4054,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     auto attn_ops = [&](void* out) {
         return std::vector<RadTensor>{
             T(d_q, RAD_BF16, { S, nq, hd }),
-            T(d_c, bf16 ? RAD_BF16 : RAD_F8E4M3, { nb, nkv, bs, rowb }),
+            T(d_c, bf16 ? RAD_BF16 : kvq == 4 ? RAD_I4R : RAD_F8E4M3, { nb, nkv, bs, rowb }),
             TI32({ S, maxb }, table),
             TI32({ S }, used),
             T(d_kd, RAD_F32, { S, nkv }),
@@ -4067,7 +4066,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
         PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv), PI("block_size", bs),
         PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
         PS("kv_dtype", bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4"
-                                    : kvq == 3 ? "i8" : "fp8_e4m3"),
+                                    : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : "fp8_e4m3"),
         PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs),
     };
 
@@ -37408,6 +37407,11 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h256_gqa12_i4r",    256, 12, 64,  "i4r", 0, 9000, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa12_i4r",     256, 12, 1,   "i4r", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa12_i4r",     256, 12, 5,   "i4r", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i4r", 256, 8, 97, "i4r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i4r", 256, 8, 64, "i4r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i4r",  256, 8, 1,  "i4r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i4r",  256, 8, 4,  "i4r", 0, 4096, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i4r",  256, 8, 8,  "i4r", 0, 2048, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa6_bs4_i4r", 256, 6,  100, "i4r", 0, 1024, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa6_bs4_i4r", 256, 6,  64,  "i4r", 0, 9000, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i4r",  256, 6,  1,   "i4r", 0, 1024, 4);
@@ -37560,6 +37564,7 @@ static void device_phase(const Plugin& pl) {
         for (bool rotated : {false, true}) {
             attn_gq_fold_case(pl, sequences, true, rotated, 0, rotated, 8);
             attn_gq_fold_case(pl, sequences, false, rotated, 3, rotated, 8);
+            attn_gq_fold_case(pl, sequences, false, rotated, 4, rotated, 8);
         }
     }
     attn_gq_fold_case(pl, 3, false, false, 3);
