@@ -15,18 +15,18 @@ Support development on [Patreon](https://patreon.com/StillDeadCode).
 
 ## Qwen4-35B-A3B IQR-V4 on two R9700s
 
-Two 32 GiB Radeon AI PRO R9700s running Radiance 2.4.1 on ROCm 10.1 served a single request at Qwen4's native **1M-token window** (1,048,576 tokens, shared by input and output). The model uses **IQR-V4 weights** and the measurements below use an **int8 KV cache**, two-way tensor parallelism (TP2), and three MTP draft tokens.
+Two 32 GiB Radeon AI PRO R9700s running Radiance 2.4.1 on ROCm 10.1 served a single request at Qwen4's native **1M-token window** (1,048,576 tokens, shared by input and output). The model uses **IQR-V4 weights** and the measurements below use two-way tensor parallelism (TP2) and three MTP draft tokens. The KV cache is selectable at startup. `i8` stores int8 keys and values, while `i4r` uses rotated 4-bit keys and values. Both use the same model file.
 
-| Input length | Prefill (input tok/s) | Decode (output tok/s) | Time to first token | End-to-end time |
-|---|---:|---:|---:|---:|
-| 128K | 14,770 | 290.28 | 8.92 s | 9.82 s |
-| 1M (near full) | 9,496 | 108.20 | 110.58 s | 113.02 s |
+| KV cache | Input length | Prefill (input tok/s) | Decode (output tok/s) | Time to first token | End-to-end time |
+|---|---|---:|---:|---:|---:|
+| i8 | 128K | 14,770 | 290.28 | 8.92 s | 9.82 s |
+| i8 | 1M (near full) | 9,496 | 108.20 | 110.58 s | 113.02 s |
 
 Each row is the median of two uncached requests on the same warmed server, at **batch 1**, using a repeated synthetic text passage and a fixed 256-token output. Input lengths were 131,072 and 1,048,256 tokens. The longer request finished with 64 tokens to spare and spent about 98% of its time waiting for the first token. Prefill, decode and first-token latency are server measurements. End-to-end time includes the complete HTTP request with pretokenized input.
 
 ### Quick start for Qwen4 TP2
 
-Use a Linux machine with two R9700s, the ROCm 10.1 development tools under `/opt/rocm`, GCC 14, CMake 3.21+ and Ninja. The commands below use the Hugging Face `hf` CLI and a writable `/models` directory. The [model download](https://huggingface.co/zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4) is 39.27 GiB. If you already have the verified `.rad` file, use its absolute path in the [server configuration](deploy/qwen4-35b-tp2-1m.yaml).
+Use a Linux machine with two R9700s, the ROCm 10.1 development tools under `/opt/rocm`, GCC 14, CMake 3.21+ and Ninja. The commands below use the Hugging Face `hf` CLI and a writable `/models` directory. The [model download](https://huggingface.co/zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4) is 39.27 GiB. If you already have the verified `.rad` file, set its absolute path in the configuration you select below.
 
 ```sh
 git clone --branch work/qwen4-35b-iqr-v4 --single-branch https://github.com/zihaomu/radiance.git
@@ -42,11 +42,13 @@ hf download zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4 qwen4-35b-a3b-iqr-v4.rad SHA25
 
 export HIP_VISIBLE_DEVICES=0,1  # HIP ordinals of the two available R9700s
 export RADIANCE_HOME="$PWD/build/radiance_home"
-build/bin/radiance --config deploy/qwen4-35b-tp2-1m.yaml --check
-build/bin/radiance --config deploy/qwen4-35b-tp2-1m.yaml
+config=deploy/qwen4-35b-tp2-1m-i4r.yaml  # rotated 4-bit KV
+# config=deploy/qwen4-35b-tp2-1m.yaml    # int8 KV
+build/bin/radiance --config "$config" --check
+build/bin/radiance --config "$config"
 ```
 
-The configuration reserves a 32 GiB host pool for expert weights and places the n-gram table in system RAM. It enables `wht6` TP communication and processes the prompt in 2,048-token chunks. Once the server is ready, send a request from a second terminal.
+Both configurations set a 1M context window and a batch size of one. Each reserves a 32 GiB host pool for expert weights and places the n-gram table in system RAM. It enables `wht6` TP communication and processes the prompt in 2,048-token chunks. Once the server is ready, send a request from a second terminal.
 
 ```sh
 curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \

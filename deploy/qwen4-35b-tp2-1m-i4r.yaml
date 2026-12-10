@@ -1,0 +1,23 @@
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 512
+models:
+  qwen4:
+    model: /models/qwen4-35b-a3b-iqr-v4.rad
+    tp: 2
+    tp-wire: wht6
+    placement: expert_tiered
+    host-pool-mib: 32768
+    ngram-placement: ram
+    weights-disk-tier: false
+    kv-cache-dtype: i4r
+    kv-resident: 0
+    mm-max-patches: 0
+    max-num-seqs: 1
+    max-model-len: 1048576
+    num-speculative-tokens: 3
+    max-num-batched-tokens: 2048
+    no-prefix-cache: true
+    prefix-cache-mib: 0
