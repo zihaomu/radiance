@@ -20,9 +20,13 @@ Two 32 GiB Radeon AI PRO R9700s running Radiance 2.4.1 on ROCm 10.1 served a sin
 | KV cache | Input length | Prefill (input tok/s) | Decode (output tok/s) | Time to first token | End-to-end time |
 |---|---|---:|---:|---:|---:|
 | i8 | 128K | 14,770 | 290.28 | 8.92 s | 9.82 s |
+| i4r | 128K | 14,920 | 276.65 | 8.83 s | 9.77 s |
 | i8 | 1M (near full) | 9,496 | 108.20 | 110.58 s | 113.02 s |
+| i4r | 1M (near full) | 9,553 | 88.43 | 109.91 s | 112.88 s |
 
-Each row is the median of two uncached requests on the same warmed server, at **batch 1**, using a repeated synthetic text passage and a fixed 256-token output. Input lengths were 131,072 and 1,048,256 tokens. The longer request finished with 64 tokens to spare and spent about 98% of its time waiting for the first token. Prefill, decode and first-token latency are server measurements. End-to-end time includes the complete HTTP request with pretokenized input.
+Each KV format used a separate server start on the same two cards, with an 8K warmup. Each row is the median of two uncached requests at **batch 1** using the same synthetic passage and a fixed 256-token output. Input lengths were 131,072 and 1,048,256 tokens. The 1M requests finished with 64 tokens to spare. Prefill, decode and first-token latency are server measurements. End-to-end time includes the complete HTTP request with pretokenized input.
+
+At the 1M window, Radiance budgeted **6.29 GiB per card for KV with `i8`** and **3.54 GiB with `i4r`** (44% less). The main attention cache shrank from 5.54 to 2.79 GiB per card. The QSA index and recurrent state account for most of the rest. At near-full context, decode throughput was 18.3% lower with `i4r`, and end-to-end time differed by 0.14 s. MTP accepted 40.2% of draft tokens with `i4r` and 57.4% with `i8` on this prompt.
 
 ### Quick start for Qwen4 TP2
 
