@@ -13,6 +13,51 @@ Support development on [Patreon](https://patreon.com/StillDeadCode).
 
 ---
 
+## Qwen4-35B-A3B IQR-V4 on two R9700s
+
+Two 32 GiB Radeon AI PRO R9700s running Radiance 2.4.1 on ROCm 10.1 served a single request at Qwen4's native **1M-token window** (1,048,576 tokens, shared by input and output). The model uses **IQR-V4 weights** and the measurements below use an **int8 KV cache**, two-way tensor parallelism (TP2), and three MTP draft tokens.
+
+| Input length | Prefill (input tok/s) | Decode (output tok/s) | Time to first token | End-to-end time |
+|---|---:|---:|---:|---:|
+| 128K | 14,770 | 290.28 | 8.92 s | 9.82 s |
+| 1M (near full) | 9,496 | 108.20 | 110.58 s | 113.02 s |
+
+Each row is the median of two uncached requests on the same warmed server, at **batch 1**, using a repeated synthetic text passage and a fixed 256-token output. Input lengths were 131,072 and 1,048,256 tokens. The longer request finished with 64 tokens to spare and spent about 98% of its time waiting for the first token. Prefill, decode and first-token latency are server measurements. End-to-end time includes the complete HTTP request with pretokenized input.
+
+### Quick start for Qwen4 TP2
+
+Use a Linux machine with two R9700s, the ROCm 10.1 development tools under `/opt/rocm`, GCC 14, CMake 3.21+ and Ninja. The commands below use the Hugging Face `hf` CLI and a writable `/models` directory. The [model download](https://huggingface.co/zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4) is 39.27 GiB. If you already have the verified `.rad` file, use its absolute path in the [server configuration](deploy/qwen4-35b-tp2-1m.yaml).
+
+```sh
+git clone --branch work/qwen4-35b-iqr-v4 --single-branch https://github.com/zihaomu/radiance.git
+cd radiance
+CC=gcc-14 CXX=g++-14 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DRAD_WITH_HIP=ON -DRAD_GPU_TARGETS=gfx1201 \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm
+cmake --build build --parallel 8
+
+hf download zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4 qwen4-35b-a3b-iqr-v4.rad SHA256SUMS \
+  --revision c464ecdb8d2339a400621ddd71942ac28588c74e --local-dir /models
+(cd /models && sha256sum -c SHA256SUMS)
+
+export HIP_VISIBLE_DEVICES=0,1  # HIP ordinals of the two available R9700s
+export RADIANCE_HOME="$PWD/build/radiance_home"
+build/bin/radiance --config deploy/qwen4-35b-tp2-1m.yaml --check
+build/bin/radiance --config deploy/qwen4-35b-tp2-1m.yaml
+```
+
+The configuration reserves a 32 GiB host pool for expert weights and places the n-gram table in system RAM. It enables `wht6` TP communication and processes the prompt in 2,048-token chunks. Once the server is ready, send a request from a second terminal.
+
+```sh
+curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":64,"temperature":0}'
+```
+
+For the quantization recipe and checkpoint validation, see the [Qwen4 conversion notes](docs/QWEN4-35B.md).
+
+---
+
 ## Quick Start (Docker)
 
 The host needs Docker and an `amdgpu` kernel driver supporting ROCm 10.1 (no host ROCm install required). Enable **Above 4G Decoding** and **Resizable BAR** in firmware for full performance.
@@ -79,6 +124,7 @@ Radiance serves self-contained `.rad` containers (weights, tokenizer, chat templ
 
 | Family | Notable Models & Modalities | Pre-built Containers / Conversion |
 |---|---|---|
+| **Qwen4** | Qwen4-35B-A3B MoE, native 1M context, MTP | [35B-A3B IQR-V4](https://huggingface.co/zihaomu/Qwen4-35B-A3B-Radiance-IQR-V4) · [TP2 quick start](#quick-start-for-qwen4-tp2) |
 | **Qwen3.5 / 3.6 / 3.8** | Qwen3.8-27B (vision, DFlash2), Qwen3.6-35B-A3B MoE (MTP), Qwen3.8-Flash-Next MoE (vision, MTP), Qwen3-VL 32B | [Flash-Next IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) · [27B IQ8R](https://huggingface.co/StillDeadcode/qwen3.8-27b-iq8r-dflash) · [27B IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-27b-iqr-v4) · [35B-A3B IQ8R](https://huggingface.co/StillDeadcode/qwen3.6-35b-a3b-iq8r) |
 | **Gemma 3 & 4** | Gemma 4 12B / 26B-A4B MoE / 31B (vision, audio on E2B/E4B, DFlash2/MTP), TranslateGemma 27B | [31B EXL3-V3](https://huggingface.co/keptn/gemma4-31b-exl3) · [12B EXL3-V3](https://huggingface.co/keptn/gemma4-12b-exl3) · [TranslateGemma 27B](https://huggingface.co/StillDeadcode/translategemma-27b-i8) |
 | **GLM-5.3 / DeepSeek-V4.1 / ERNIE-5.5** | GLM-5.3-Flash (vision, MTP), DeepSeek-V4.1-Flash (vision, DSpark), ERNIE-5.5-Flash-Preview (DSpark) | [GLM-5.3 IQR-V4](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) · [DeepSeek-V4.1](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad) · `rad-convert` |
