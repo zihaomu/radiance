@@ -84,3 +84,22 @@ extern "C" int seal_launch(void *stream, int kind, int protect, int len, int nro
                        protect?128:0,protect?256:0);
     return hipGetLastError()==hipSuccess ? 0 : -1;
 }
+
+// Diagnostic gather uses a bounded staging buffer. Only logical groups referenced by
+// this step are copied out. Page ids are resolved through the original BF16 table.
+__global__ static void gather_groups(const uint16_t *pool, const int *pages, const int *groups,
+                                     int visible, uint16_t *dst) {
+    const int token=groups[blockIdx.x/16]*16+blockIdx.x%16;
+    const int col=threadIdx.x;
+    auto out=reinterpret_cast<uint4*>(dst)+blockIdx.x*64;
+    if(token>=visible) { out[col]=make_uint4(0,0,0,0); return; }
+    const int physical=pages[token/4]*4+token%4;
+    out[col]=reinterpret_cast<const uint4*>(pool)[size_t(physical)*64+col];
+}
+
+extern "C" int seal_gather_trace(void *stream, const uint16_t *pool, const int *pages,
+                                 const int *ids, int ng, int visible, uint16_t *out) {
+    hipLaunchKernelGGL(gather_groups,dim3(ng*16),dim3(64),0,(hipStream_t)stream,
+                       pool,pages,ids,visible,out);
+    return hipGetLastError()==hipSuccess?0:-1;
+}
