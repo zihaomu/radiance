@@ -156,10 +156,10 @@ struct Row {
         }
     }
 
-    template<bool Value>
+    template<bool Value,bool Mixed>
     __device__ __forceinline__ Frag get(int t,int h) const {
         const int o=2*t+h;
-        if(!cold) {
+        if(Mixed && !cold) {
             const uint4 u=*(const uint4*)(hot+(Value?256:0)+o*8);
             return D::mk(make_uint2(u.x,u.y),make_uint2(u.z,u.w));
         }
@@ -188,10 +188,11 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
     auto qp=(const uint16_t*)a.q+(seq*8+(c%8))*256;
     uint32_t qw[16][4];
     r4d_i4r::rot256_frag_pk(qp,lane,.0625f*1.44269504089f,qw);
-    Frag qf[16];
+    __shared__ Frag qs[16][32];
     #pragma unroll
     for(int t=0;t<16;t++)
-        qf[t]=D::mk(make_uint2(qw[t][0],qw[t][1]),make_uint2(qw[t][2],qw[t][3]));
+        qs[t][lane]=D::mk(make_uint2(qw[t][0],qw[t][1]),make_uint2(qw[t][2],qw[t][3]));
+    lds_barrier();
     v8f acc[16]={};
     float l_i=0,m_ref=-3.e38f;
     __shared__ __align__(16) uint16_t vt[256*24];
@@ -199,15 +200,27 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
     for(int tile=lo;tile<hi;tile++) {
         const int k0=tile*16,kk=min(k0+c,ctx-1);
         Row<Width> row(a,b,bt[kk/4],kk%4,len);
-        v8f s={};
-        #pragma unroll
-        for(int t=0;t<16;t+=2) {
-            auto key0=row.template get<false>(t,h);
-            auto key1=row.template get<false>(t+1,h);
-            sched_barrier();
-            s=D::wmma(key0,qf[t],s);
-            s=D::wmma(key1,qf[t+1],s);
-        }
+        auto stage=[&](auto mix) {
+            constexpr bool mixed=decltype(mix)::value;
+            #pragma unroll
+            for(int t=0;t<16;t++) {
+                auto v=__builtin_bit_cast(v8s,row.template get<true,mixed>(t,h));
+                #pragma unroll
+                for(int j=0;j<8;j++) vt[(16*t+h*8+j)*24+c]=v[j];
+            }
+            v8f result={};
+            #pragma unroll
+            for(int t=0;t<16;t+=4) {
+                Frag keys[4];
+                #pragma unroll
+                for(int j=0;j<4;j++) keys[j]=row.template get<false,mixed>(t+j,h);
+                sched_barrier();
+                #pragma unroll
+                for(int j=0;j<4;j++) result=D::wmma(keys[j],qs[t+j][lane],result);
+            }
+            return result;
+        };
+        v8f s=wave_any(!row.cold)?stage(std::true_type{}):stage(std::false_type{});
         float sc[8],smax=-INFINITY;
         #pragma unroll
         for(int e=0;e<8;e++) {
@@ -232,13 +245,6 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
         }
         l_i+=sum;
         auto prob=D::mk(make_uint2(pw[0],pw[1]),make_uint2(pw[2],pw[3]));
-        #pragma unroll
-        for(int t=0;t<16;t++) {
-            auto v=__builtin_bit_cast(v8s,row.template get<true>(t,h));
-            #pragma unroll
-            for(int j=0;j<8;j++) vt[(16*t+h*8+j)*24+c]=v[j];
-            sched_barrier();
-        }
         lds_barrier();
         #pragma unroll
         for(int t=0;t<16;t++) {
