@@ -53,7 +53,7 @@ def bench(kind):
     rng=np.random.default_rng(17)
     period=2048
     x=bf16(rng.standard_normal((period,2,256),dtype='f4'))
-    packed=pack(rotate(x),FORMATS[kind])
+    packed=pack(rotate(x),FORMATS['A' if kind=='stock' else kind])
     z,mu,inv=packed.read(np.arange(period))
     decoded=rotate(z+mu[inv],inverse=True)
     k,v=[gpu(x[:,i]).bfloat16().repeat(2,1) for i in (0,1)]
@@ -61,18 +61,18 @@ def bench(kind):
         blocks=length//4
         table=rng.permutation(blocks).astype('i4')
         bt=gpu(table)
-        width={'A':260,'B':278,'D':214}[kind]
+        width={'stock':260,'A':261,'B':278,'D':214}[kind]
         kv=torch.empty((blocks,1,4,width),device='cuda',dtype=torch.uint8)
         positions=torch.arange(length,dtype=torch.int32,device='cuda')
         slots=bt[positions//4]*4+positions%4
-        live=torch.empty((2496,512),device='cuda',dtype=torch.bfloat16)
+        live=torch.empty((4992,512),device='cuda',dtype=torch.bfloat16)
 
         def write(s,t):
             off=s%period
             native.launch(native.lib.seal_store,k[off:off+t],v[off:off+t],positions[s:s+t],
                           slots[s:s+t],bt,kv,live)
 
-        if kind=='A':
+        if kind=='stock':
             copies=(length+period-1)//period
             kv[bt.long()]=gpu(packed.rows).view(-1,1,4,width).repeat(copies,1,1,1)[:blocks]
         else:
@@ -92,7 +92,7 @@ def bench(kind):
                 selected[i,:len(pages)]=table[pages]
             ids=(pages[:,None]*4+np.arange(4)).ravel()[:used[-1]]
             cold=(ids>=128)&((ids//16+1)*16<=length-256)
-            if kind=='A':
+            if kind=='stock':
                 cold[:]=True
             rows=np.where(cold[:,None,None],decoded[ids%period],x[ids%period])
             ref=bf16(probs(q[-1]@rows[:,0].T/16)@rows[:,1])
@@ -100,7 +100,7 @@ def bench(kind):
             sel,counts=gpu(selected),gpu(used)
             out=torch.empty_like(query)
             def read():
-                if kind=='A':
+                if kind=='stock':
                     stock_read(query,kv,sel,counts,out)
                 else:
                     native.launch(native.lib.seal_attend,query,kv,sel,counts,
@@ -111,7 +111,7 @@ def bench(kind):
             if not np.isfinite(actual).all() or rel>.01:
                 raise ValueError((kind,length,n,rel))
             yield dict(kind=kind,context=length,queries=n,op='read',us=us,rel_l2=rel)
-        if kind!='A':
+        if kind!='stock':
             # A full-step repeat would clobber the BF16 ring if it started at a different
             # position. Reissue exactly the same positions and values, in the same order.
             for n in (1,4,8,2048):
@@ -128,7 +128,7 @@ if __name__=='__main__':
         native.tmp=torch.empty(2048*8*2*258*4,dtype=torch.uint8,device='cuda')
         writer=csv.DictWriter(f,fieldnames=['kind','context','queries','op','us','rel_l2'])
         writer.writeheader()
-        for fmt in 'ABD':
+        for fmt in ('stock','A','B','D'):
             for row in bench(fmt):
                 writer.writerow(row)
                 f.flush()

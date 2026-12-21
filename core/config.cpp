@@ -420,7 +420,7 @@ bool parse_kv_cache_dtype(const char*, const char* v, Config* c, ParseCtx*) {
         return false;
     }
 #ifdef RAD_SEALKV_NATIVE
-    if (!std::strcmp(v,"seal-b") || !std::strcmp(v,"seal-d")) {
+    if (!std::strcmp(v,"seal-a") || !std::strcmp(v,"seal-b") || !std::strcmp(v,"seal-d")) {
         c->kv_cache_dtype=v;
         return true;
     }
@@ -428,7 +428,7 @@ bool parse_kv_cache_dtype(const char*, const char* v, Config* c, ParseCtx*) {
     if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
         std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
 #ifdef RAD_SEALKV_NATIVE
-        RAD_ERR("--kv-cache-dtype accepts bf16, i8, i6r, i4r, fp8, seal-b or seal-d. Got '%s'", v);
+        RAD_ERR("--kv-cache-dtype accepts bf16, i8, i6r, i4r, fp8, seal-a, seal-b or seal-d. Got '%s'", v);
 #else
         RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
 #endif
@@ -805,7 +805,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "Not with --gpu-memory-mib", &Config::gpu_headroom_mib, 0, INT64_MAX / ((int64_t)1 << 20), nullptr, "--gpu-headroom"),
         opt_custom("--kv-cache-dtype", "T",
 #ifdef RAD_SEALKV_NATIVE
-                "Experimental seal-b (K4V4) | seal-d (K4V2) require Qwen4,\n"
+                "Experimental seal-a (protected i4r) | seal-b (K4V4) | seal-d (K4V2) require Qwen4,\n"
                 "TP2, B1, MTP0/3, no prefix cache and no KV streaming.\n"
 #endif
                 "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
@@ -2160,11 +2160,11 @@ int config_parse(int argc, char** argv, Config* c) {
      * rank's share of it, whichever of the two options came first. */
     if (ctx.pool_all) c->host_pool_mib /= std::max(c->tp, 1);
 #ifdef RAD_SEALKV_NATIVE
-    if (c->kv_cache_dtype=="seal-b" || c->kv_cache_dtype=="seal-d") {
+    if (c->kv_cache_dtype=="seal-a" || c->kv_cache_dtype=="seal-b" || c->kv_cache_dtype=="seal-d") {
         if (c->tp!=2 || c->max_seqs!=1 || c->max_tok>2048 ||
             c->kv_resident || c->prefix_cache || c->prefix_cache_mib ||
             (c->n_spec!=0 && c->n_spec!=3) || c->spec_ngram>0 || c->prefill_span>1) {
-            RAD_ERR("seal-b/d requires TP2, B1, MTP0/3, <=2048 rows, no prefix cache, "
+            RAD_ERR("seal-a/b/d requires TP2, B1, MTP0/3, <=2048 rows, no prefix cache, "
                     "KV streaming, n-gram draft or prefill span");
             return RAD_E_INVAL;
         }

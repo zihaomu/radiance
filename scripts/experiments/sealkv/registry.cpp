@@ -1,11 +1,14 @@
+#include <cstdlib>
+#include <cstring>
 #include "rad_abi.h"
+extern "C" int seal_attend_slow(const RadArgs *, RadStream);
 #include "rad_abi_layout.h"
 
 extern "C" int seal_store(const RadArgs *, RadStream);
 extern "C" int seal_attend(const RadArgs *, RadStream);
 
 namespace {
-const RadPluginInfo info={RAD_PLUGIN_KERNEL,"sealkv","0.1.0",
+const RadPluginInfo info={RAD_PLUGIN_KERNEL,"sealkv","0.2.0",
                          "Qwen4 paged K4V4/K4V2 with 16-token means, B1", "gfx1201"};
 const RadParamSpec params[]={{"M",RAD_P_INT,1,0},{"row_bytes",RAD_P_INT,1,0}};
 const RadOperandSpec store[]={
@@ -24,7 +27,11 @@ int64_t scratch(const RadArgs*) {
 }
 RadKernelInfo row(int i) {
     RadKernelInfo r{};
-    r.name=i==2?"seal_attend_gate_d256_gqa8":i?"seal_attend_d256_gqa8":"seal_store_d256";
+    const char* reader=std::getenv("RADIANCE_SEAL_READER");
+    const bool slow=reader && std::strcmp(reader,"scalar")==0;
+    r.name=!i ? "seal_store_d256" :
+        slow ? (i==2?"seal_attend_gate_scalar_d256_gqa8":"seal_attend_scalar_d256_gqa8") :
+               (i==2?"seal_attend_gate_wmma_d256_gqa8":"seal_attend_wmma_d256_gqa8");
     r.op=schema[i].op;
     r.family="attn";
     r.computes=schema[i].doc;
@@ -32,7 +39,7 @@ RadKernelInfo row(int i) {
     r.dtypes="bf16, K4V4/K4V2";
     r.domain=RAD_DOMAIN_DEVICE;
     r.priority=10;
-    r.launch=i?seal_attend:seal_store;
+    r.launch=i?(slow?seal_attend_slow:seal_attend):seal_store;
     r.scratch=i?scratch:nullptr;
     return r;
 }

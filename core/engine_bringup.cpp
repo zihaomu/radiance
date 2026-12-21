@@ -1219,6 +1219,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
      * other callers and means the plugin's default. */
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
 #ifdef RAD_SEALKV_NATIVE
+                : cfg_.kv_cache_dtype == "seal-a" ? RAD_DT_PLUGIN_BASE + 103
                 : cfg_.kv_cache_dtype == "seal-b" ? RAD_DT_PLUGIN_BASE + 101
                 : cfg_.kv_cache_dtype == "seal-d" ? RAD_DT_PLUGIN_BASE + 102
 #endif
@@ -1422,13 +1423,13 @@ int Engine::declare() {
      * the flag is turned off here, with the decision named, before anything is planned for it. */
     (void)rad_tools_probe(plugins_, meta_, &arch_probe_, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
 #ifdef RAD_SEALKV_NATIVE
-    if (cfg_.kv_cache_dtype == "seal-b" || cfg_.kv_cache_dtype == "seal-d") {
+    if (cfg_.kv_cache_dtype == "seal-a" || cfg_.kv_cache_dtype == "seal-b" || cfg_.kv_cache_dtype == "seal-d") {
         if (!meta_.arch_id || std::strcmp(meta_.arch_id,"qwen4exp") ||
             cfg_.tp!=2 || cfg_.max_seqs!=1 || cfg_.max_tok>2048 ||
             cfg_.kv_resident || cfg_.prefix_cache || cfg_.prefix_cache_mib ||
             cfg_.n_spec<0 || (cfg_.n_spec!=0 && cfg_.n_spec!=3) ||
             std::getenv("RADIANCE_SEAL_VIEW") || std::getenv("RADIANCE_SEAL_CAPTURE")) {
-            RAD_ERR("seal-b/d requires Qwen4 TP2 B1, MTP0/3, <=2048 rows, no prefix or KV streaming");
+            RAD_ERR("seal-a/b/d requires Qwen4 TP2 B1, MTP0/3, <=2048 rows, no prefix or KV streaming");
             return RAD_E_UNSUPPORTED;
         }
     }

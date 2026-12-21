@@ -989,12 +989,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * and libavx. */
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
 #ifdef RAD_SEALKV_NATIVE
-        if (ctx->kv_dtype == RAD_DT_PLUGIN_BASE+101 || ctx->kv_dtype == RAD_DT_PLUGIN_BASE+102) {
+        if (ctx->kv_dtype == RAD_DT_PLUGIN_BASE+103 || ctx->kv_dtype == RAD_DT_PLUGIN_BASE+101 || ctx->kv_dtype == RAD_DT_PLUGIN_BASE+102) {
             if (g.head_dim!=256 || g.n_head!=8 || g.n_head_kv!=1 || g.max_seqs!=1 ||
                 g.max_tok>2048 || g.world!=2 || g.act_dtype!=RAD_BF16)
                 return RAD_E_UNSUPPORTED;
             // 68 B of a striped mean record and a 4-byte logical page id per page.
-            g.seal_row = ctx->kv_dtype == RAD_DT_PLUGIN_BASE+101 ? 278 : 214;
+            g.seal_row = ctx->kv_dtype == RAD_DT_PLUGIN_BASE+103 ? 261 :
+                         ctx->kv_dtype == RAD_DT_PLUGIN_BASE+101 ? 278 : 214;
             fd.dtype = RAD_U8;
             fd.state_dim[0] = g.seal_row;
         }

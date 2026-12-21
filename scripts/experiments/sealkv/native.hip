@@ -25,8 +25,17 @@ __global__ void append_live(Cache a, const uint16_t *k, const uint16_t *v, const
     const int i=blockIdx.x, j=threadIdx.x, pos=a.positions[i];
     if (pos<0 || slots[i]<0) return;
     auto dst=a.live+slot_for(pos)*512;
-    dst[j]=k[i*256+j];
-    dst[256+j]=v[i*256+j];
+    const int role=j>>5,lane=j&31,col=lane*8;
+    auto src=(role?v:k)+i*256+col;
+    dst+=role*256+col;
+    *(uint4*)dst=*(const uint4*)src;
+    // Store a short-lived WMMA view. Original BF16 remains authoritative for
+    // closing groups and the independent scalar oracle, even on rollback.
+    float x[8];
+    for(int t=0;t<8;t++) x[t]=fp(src[t]);
+    r4d_i4r::flip<8>(x,r4d_i4r::sign_bits(col,8));
+    r4d_fwht_wave<256>(x,lane);
+    for(int t=0;t<8;t++) ((__fp16*)(dst+2496*512))[t]=(__fp16)(x[t]*.0625f);
     // The first token of each page publishes its logical id even on reuse.
     if(!j && !(pos%4)) *(int*)a.page(slots[i]/4)=pos/4;
 }
@@ -36,14 +45,15 @@ __global__ void close_groups(Cache a) {
     const int start=((a.positions[0]-tail)&~15)+int(blockIdx.x)*16;
     if(start<sink || start+16+tail>a.positions[a.n-1]+1) return;
     const int r=threadIdx.x/32, lane=threadIdx.x%32, role=blockIdx.y, word=role*32+lane;
-    const int stride=a.row_bytes-18;
-    auto dst=a.logical((start+r)/4)+header+(r%4)*stride;
+    const bool plain=a.row_bytes==261;
+    const int stride=plain?260:a.row_bytes-18;
+    auto dst=a.logical((start+r)/4)+(plain?4:header)+(r%4)*stride;
     auto src=a.live+slot_for(start+r)*512+role*256+lane*8;
     float x[8];
     for(int j=0;j<8;j++) x[j]=fp(src[j]);
     auto mw=(uint32_t*)(a.logical(start/4+word/16)+8)+word%16;
     auto ms=(uint16_t*)(a.logical(start/4)+4)+role;
-    encode_group(x,sums,16,role,stride,dst,mw,ms);
+    encode_group(x,sums,16,role,stride,dst,plain?nullptr:mw,plain?nullptr:ms);
 }
 
 struct Attention {
@@ -66,7 +76,7 @@ __device__ void unpack(const uint8_t *x, int lane, float scale, float (&v)[8]) {
 
 // A CTA covers a range of the selected pages, four waves cover the four rows.
 // Keep protected and rotated values in separate bases until the final reduction.
-template<int V>
+template<int V,bool Mean=true>
 __global__ void attend_pages(Attention a) {
     __shared__ float partial[4][pitch];
     const int lane=threadIdx.x%32, wave=threadIdx.x/32, col=lane*8;
@@ -89,18 +99,20 @@ __global__ void attend_pages(Attention a) {
         const bool cold=token>=sink && (group+4)*4<=len-tail;
         float k[8],v[8],dot=0;
         if(cold) {
-            const auto row=page+header+wave*stride;
+            const auto row=page+(Mean?header:4)+wave*stride;
             const auto scales=(const __fp16*)(row+stride-4);
             unpack<4>(row,lane,float(scales[0]),k);
             unpack<V>(row+128,lane,float(scales[1]),v);
+            if constexpr (Mean) {
             auto ms=(const uint16_t*)(a.cache.logical(group)+4);
             uint32_t mk=((const uint32_t*)(a.cache.logical(group+lane/16)+8))[lane%16];
             uint32_t mv=((const uint32_t*)(a.cache.logical(group+2+lane/16)+8))[lane%16];
             for(int j=0;j<8;j++) {
                 k[j]+=float(int((mk>>(4*j))&15)-8)*fp(ms[0]);
                 v[j]+=float(int((mv>>(4*j))&15)-8)*fp(ms[1]);
-                dot+=rq[j]*k[j];
             }
+            }
+            for(int j=0;j<8;j++) dot+=rq[j]*k[j];
         } else {
             auto src=a.cache.live+slot_for(token)*512+col;
             for(int j=0;j<8;j++) {
@@ -172,9 +184,9 @@ __global__ void finish(Attention a,const uint16_t *g,uint8_t *codes,float *scale
 
 bool geometry(const RadTensor &pool,const RadTensor &live,int n) {
     return n>0 && n<=2048 && pool.dtype==RAD_U8 && pool.rank==4 && pool.shape[1]==1 &&
-           pool.shape[2]==4 && (pool.shape[3]==214 || pool.shape[3]==278) &&
+           pool.shape[2]==4 && (pool.shape[3]==261 || pool.shape[3]==214 || pool.shape[3]==278) &&
            pool.stride[0]==pool.shape[3]*4 && live.dtype==RAD_BF16 &&
-           live.shape[0]==sink+ring && live.stride[0]==512;
+           live.shape[0]==2*(sink+ring) && live.stride[0]==512;
 }
 } // namespace
 
@@ -187,13 +199,13 @@ extern "C" int seal_store(const RadArgs *a, RadStream stream) {
     Cache c{(uint8_t*)t[5].data,(uint16_t*)t[6].data,(int*)t[2].data,(int*)t[4].data,
             n,int(t[5].shape[3])};
     auto s=(hipStream_t)stream;
-    hipLaunchKernelGGL(append_live,dim3(n),dim3(256),0,s,c,(uint16_t*)t[0].data,
+    hipLaunchKernelGGL(append_live,dim3(n),dim3(64),0,s,c,(uint16_t*)t[0].data,
                        (uint16_t*)t[1].data,(int*)t[3].data);
     hipLaunchKernelGGL(close_groups,dim3((n+15)/16,2),dim3(512),0,s,c);
     return hipGetLastError()==hipSuccess?RAD_OK:RAD_E_DEVICE;
 }
 
-extern "C" int seal_attend(const RadArgs *a, RadStream stream) {
+extern "C" int seal_attend_slow(const RadArgs *a, RadStream stream) {
     if(a->n_t!=8 && a->n_t!=11) return RAD_E_INVAL;
     auto t=a->t;
     const int n=int(t[0].shape[0]), splits=n<=32 ? 32 : n<=256 ? 8 : 2;
@@ -206,7 +218,9 @@ extern "C" int seal_attend(const RadArgs *a, RadStream stream) {
                   (float*)a->scratch,(uint16_t*)t[7].data};
     const dim3 grid(splits,n*8);
     auto s=(hipStream_t)stream;
-    if(c.row_bytes==214)
+    if(c.row_bytes==261)
+        hipLaunchKernelGGL((attend_pages<4,false>),grid,dim3(128),0,s,arg);
+    else if(c.row_bytes==214)
         hipLaunchKernelGGL((attend_pages<2>),grid,dim3(128),0,s,arg);
     else
         hipLaunchKernelGGL((attend_pages<4>),grid,dim3(128),0,s,arg);

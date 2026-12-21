@@ -50,8 +50,8 @@ def test(kind):
     blocks=len(x)//4
     table=rng.permutation(blocks).astype('i4')
     bt=torch.from_numpy(table).cuda()
-    kv=torch.full((blocks,1,4,stride+18),0xff,dtype=torch.uint8,device='cuda')
-    live=torch.full((2496,512),float('nan'),device='cuda',dtype=torch.bfloat16)
+    kv=torch.full((blocks,1,4,stride+(1 if kind=="A" else 18)),0xff,dtype=torch.uint8,device='cuda')
+    live=torch.full((4992,512),float('nan'),device='cuda',dtype=torch.bfloat16)
     packed=pack(rotate(x),fmt)
     z,mu,inv=packed.read(np.arange(len(x)))
     decoded=rotate(z+mu[inv],inverse=True)
@@ -121,8 +121,8 @@ def test(kind):
     words=pages[:,8:72].copy().reshape(-1,256)
     scales=pages[::4,4:8]
     np.testing.assert_array_equal(pages[:,:4].copy().view('i4').ravel(),np.arange(32,complete//4))
-    np.testing.assert_array_equal(pages[:,72:].reshape(-1,stride),packed.rows[128:complete])
-    np.testing.assert_array_equal(np.hstack((words,scales)),packed.records[8:complete//16,:260])
+    np.testing.assert_array_equal(pages[:,4 if kind=="A" else 72:].reshape(-1,stride),packed.rows[128:complete])
+    if kind!="A": np.testing.assert_array_equal(np.hstack((words,scales)),packed.records[8:complete//16,:260])
     append(8196,8204)
     # The last query of this verify batch changes a group's eligibility.
     # Vary only the three uncommitted rows, holding the query and selection fixed.
@@ -160,5 +160,5 @@ def test(kind):
 
 if __name__=='__main__':
     tmp=torch.empty(2048*8*2*258*4,dtype=torch.uint8,device='cuda')
-    for key in 'BD':
+    for key in 'ABD':
         test(key)

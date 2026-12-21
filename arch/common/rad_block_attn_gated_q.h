@@ -801,7 +801,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     if (g.seal_row) {
         if (!rad_op_declared(b,"seal_store") || !rad_op_declared(b,"seal_attend"))
             return RAD_E_UNSUPPORTED;
-        live_kv=decl_b(b,nm.f("blk.%d.seal_live",l),RAD_BF16,{2496,512},RAD_BUF_PERSIST);
+        live_kv=decl_b(b,nm.f("blk.%d.seal_live",l),RAD_BF16,{4992,512},RAD_BUF_PERSIST);
         op_seal_store=rw(b,RAD_OP(b,"seal_store",
                 RAD_PARAMS(RAD_RANGE("M",1,g.max_tok),RAD_INT("row_bytes",g.seal_row)),
                 RAD_NOWEIGHTS),{w.k,w.v},{live_kv});
