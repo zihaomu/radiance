@@ -66,6 +66,7 @@ if __name__=='__main__':
     with args.dest.open('w') as f:
         out=csv.writer(f)
         out.writerow(['file','row','method','tail','output_rel_l2','v_mse','cold_fraction'])
-        for pattern in ['r1-l0*-n8192-t2048.qbt','r1-l0*-n65536-t2048.qbt']:
-            for path in sorted(args.trace.glob(pattern)):out.writerows(sample(path))
-
+        for end in (8192,65536):
+            for layer in (0,5,9):
+                path=args.trace/f'r1-l{layer:02d}-n{end}-t2048.qbt'
+                out.writerows(sample(path))
