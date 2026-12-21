@@ -127,7 +127,32 @@ __device__ __forceinline__ Frag expand(uint32_t word,uint32_t sc,uint32_t mu,uin
     return D::mk(make_uint2(w[0],w[1]),make_uint2(w[2],w[3]));
 }
 
-template<int Width>
+// Pair low and high halves of each word. Two fp16 mantissas can
+// then be filled by one shift and one mask/or, also for the 2-bit V
+// levels. Permute Q once, and scatter V back during the LDS transpose.
+__device__ __forceinline__ Frag interleave(Frag f) {
+    return __builtin_shufflevector(f,f,0,4,1,5,2,6,3,7);
+}
+template<int Bits,bool Mean>
+__device__ __forceinline__ Frag paired(uint32_t raw,uint32_t sc,uint32_t mu,uint32_t ms) {
+    uint32_t w[4];
+    uint32_t u=Bits==4 ? raw^0x88888888u : ((raw|(raw<<8))&0x00ff00ffu)^0x00aa00aau;
+    const Half2 scale=__builtin_bit_cast(Half2,sc*0x10001u);
+    const Half2 mu_scale=__builtin_bit_cast(Half2,ms*0x10001u);
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        uint32_t x=(((u>>(i*Bits))&(Bits==4?0x000f000fu:0x00030003u))<<1)|0x60006000u;
+        Half2 r=(__builtin_bit_cast(Half2,x)-(_Float16)(Bits==4?519.5f:513.5f))*scale;
+        if constexpr (Mean) {
+            uint32_t m=((mu>>(4*i))&0x000f000fu)|0x64006400u;
+            r+=(__builtin_bit_cast(Half2,m)-(_Float16)1032.f)*mu_scale;
+        }
+        w[i]=__builtin_bit_cast(uint32_t,r);
+    }
+    return D::mk(make_uint2(w[0],w[1]),make_uint2(w[2],w[3]));
+}
+
+template<int Width,bool Fast>
 struct Row {
     static constexpr bool mean=Width!=261;
     static constexpr int stride=Width==214?196:260;
@@ -185,10 +210,14 @@ struct Row {
         const int o=2*t+h;
         if(Mixed && !cold) {
             const uint4 u=*(const uint4*)(hot+(Value?256:0)+o*8);
-            return D::mk(make_uint2(u.x,u.y),make_uint2(u.z,u.w));
+            Frag v=D::mk(make_uint2(u.x,u.y),make_uint2(u.z,u.w));
+            return Fast?interleave(v):v;
         }
         uint32_t w;
-        if constexpr (Value && Width==214) w=signed_pairs(((const uint16_t*)(data+128))[o]);
+        if constexpr (Value && Width==214) {
+            w=((const uint16_t*)(data+128))[o];
+            if constexpr (!Fast) w=signed_pairs(w);
+        }
         else w=((const uint32_t*)(data+(Value?128:0)))[o];
         uint32_t mu=0,ms=0;
         if constexpr (mean && Shared==2) {
@@ -200,14 +229,18 @@ struct Row {
             mu=words[(Value?2:0)+t/8][o%16];
             ms=Value?vs:ks;
         }
+        if constexpr (Fast)
+            return paired<Value && Width==214 ? 2:4,mean>(w,Value?scale>>16:scale&65535,mu,ms);
         return expand<mean>(w,Value?scale>>16:scale&65535,mu,ms);
     }
 };
 
 // D256 GQA8, one wave owns all eight heads and one split of the selected
 // pages. This matches the i4r PF16 partial/split ABI, including inactive splits.
-template<int Width,int Shared>
+template<int Width,int Shared,int FixedTail=0>
 __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits) {
+    constexpr bool fast=FixedTail!=0;
+    if constexpr (fast) { b.striped=true; b.tail=FixedTail; }
     const int seq=blockIdx.z, sp=blockIdx.x, lane=threadIdx.x,c=lane&15,h=lane>>4;
     const int ctx=a.seqused_k[seq],ntl=(ctx+15)/16,tps=(ntl+splits-1)/splits;
     const int lo=sp*tps,hi=min(lo+tps,ntl);
@@ -219,8 +252,10 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
     r4d_i4r::rot256_frag_pk(qp,lane,.0625f*1.44269504089f,qw);
     __shared__ Frag qs[16][32];
     #pragma unroll
-    for(int t=0;t<16;t++)
-        qs[t][lane]=D::mk(make_uint2(qw[t][0],qw[t][1]),make_uint2(qw[t][2],qw[t][3]));
+    for(int t=0;t<16;t++) {
+        Frag q=D::mk(make_uint2(qw[t][0],qw[t][1]),make_uint2(qw[t][2],qw[t][3]));
+        qs[t][lane]=fast?interleave(q):q;
+    }
     lds_barrier();
     v8f acc[16]={};
     float l_i=0,m_ref=-3.e38f;
@@ -230,7 +265,7 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
     #pragma unroll 1
     for(int tile=lo;tile<hi;tile++) {
         const int k0=tile*16,kk=min(k0+c,ctx-1);
-        Row<Width> row(a,b,bt[kk/4],kk%4,len);
+        Row<Width,fast> row(a,b,bt[kk/4],kk%4,len);
         auto part=stash[Shared?c/4:0];
         if constexpr (Shared) {
             row.template stage_means<Shared==2>(part,c,h,vm[Shared==2?c/4:0]);
@@ -242,7 +277,7 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
             for(int t=0;t<16;t++) {
                 auto v=__builtin_bit_cast(v8s,row.template get<true,mixed,Shared>(t,h,part));
                 #pragma unroll
-                for(int j=0;j<8;j++) vt[(16*t+h*8+j)*24+c]=v[j];
+                for(int j=0;j<8;j++) vt[(16*t+h*8+(fast?j/2+4*(j%2):j))*24+c]=v[j];
             }
             v8f result={};
             #pragma unroll
@@ -326,6 +361,27 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
     }
     if(!h) { sm[idx]=m_ref; sm[nrow+idx]=lrow; }
 }
+// Optional locality experiment. Sort only full pages within a wave. Leave a
+// ragged last page in its original slot so the usual causal mask still applies.
+__global__ void group_pages(R4DArgs a,int bytes,int *out) {
+    const int seq=blockIdx.y,lane=threadIdx.x;
+    const int i=blockIdx.x*32+lane,full=a.seqused_k[seq]/4;
+    const int offset=seq*513+i;
+    int page=i<full ? a.block_table[offset] : 0;
+    int key=i<full ? *(const int*)((const uint8_t*)a.kv+size_t(page)*bytes) : 0x7fffffff;
+    #pragma unroll
+    for(int size=2;size<=32;size*=2) {
+        #pragma unroll
+        for(int stride=size/2;stride;stride/=2) {
+            int peer=__shfl_xor(key,stride,32);
+            int other=__shfl_xor(page,stride,32);
+            bool ascending=((lane&size)!=0)==((lane&stride)!=0);
+            if(ascending ? peer<key : peer>key) { key=peer; page=other; }
+        }
+    }
+    if(i<full) out[offset]=page;
+    if(!i && (a.seqused_k[seq]&3)) out[offset+full]=a.block_table[offset+full];
+}
 } // namespace sealwmma
 
 extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
@@ -354,6 +410,14 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     sealwmma::Pages b{(const int*)t[4].data,(const int*)t[5].data,(const uint16_t*)t[6].data,
                       int(t[1].shape[0]),int(t[6].shape[0]/2)-2240,
                       std::getenv("RADIANCE_SEAL_MEAN_PLANE")==nullptr};
+    if(std::getenv("RADIANCE_SEAL_GROUP_PAGES")) {
+        long used=r4d_decode_scratch(&r,sp,options);
+        if(call->scratch_bytes<used+int64_t(n)*513*4) return RAD_E_SCRATCH;
+        auto sorted=(int*)((uint8_t*)call->scratch+used);
+        int bytes=4*width-(b.striped || width==261 ? 0:68);
+        hipLaunchKernelGGL(sealwmma::group_pages,dim3(16,n),dim3(32),0,s,r,bytes,sorted);
+        r.block_table=sorted;
+    }
     auto run=[&](auto W) {
         constexpr int w=decltype(W)::value;
         if constexpr(w!=261) {
@@ -365,6 +429,13 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
                 hipLaunchKernelGGL((sealwmma::selected_wmma<w,true>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
                 return;
             }
+        }
+        if(b.striped && std::getenv("RADIANCE_SEAL_PAIR")) {
+            if(b.tail==256)
+                hipLaunchKernelGGL((sealwmma::selected_wmma<w,0,256>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
+            else
+                hipLaunchKernelGGL((sealwmma::selected_wmma<w,0,1024>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
+            return;
         }
         hipLaunchKernelGGL((sealwmma::selected_wmma<w,false>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
     };

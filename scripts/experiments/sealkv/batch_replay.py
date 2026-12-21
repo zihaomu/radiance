@@ -3,6 +3,7 @@ import argparse
 import csv
 import ctypes as C
 import json
+import os
 from pathlib import Path
 import statistics
 
@@ -103,7 +104,7 @@ def replay(path,args):
     base,_=prepare('stock',x,bt,n)
     variants={k:prepare(k,x,bt,n) for k in args.kinds}
     gate=torch.randn((n,4096),device='cuda',dtype=torch.bfloat16)
-    for t in sorted({v for v in (1,2,3,4,8,n) if v<=n}):
+    for t in ([n] if args.full_step else sorted({v for v in (args.rows or [1,2,3,4,8,n]) if v<=n})):
         for mode in args.modes:
             out=torch.empty_like(q[-t:])
             codes=torch.empty_like(out,dtype=torch.int8 if mode=='h' else torch.float8_e4m3fn)
@@ -120,6 +121,13 @@ def replay(path,args):
             for k,(kv,live) in variants.items():
                 inp=(q[-t:],kv,*common,positions[-t:],bt,live,out,*extra)
                 calls[k]=bind(api.lib.seal_attend,*inp)
+                if args.sweep:
+                    def force(v,fn=calls[k]):
+                        os.environ['RADIANCE_SEAL_SPLITS']=str(v)
+                        try:fn()
+                        finally:del os.environ['RADIANCE_SEAL_SPLITS']
+                    for v in ([8,16,32,48,64] if t<=8 else [1,2]):
+                        calls[f'{k}-{v}']=lambda v=v,force=force:force(v)
                 if args.compare: calls[k+'-ref']=bind(api.lib.seal_attend_slow,*inp)
             outputs={}
             for key,fn in calls.items():
@@ -132,12 +140,13 @@ def replay(path,args):
             for key,vs in times.items():
                 y=outputs[key][0].float()
                 assert torch.isfinite(y).all()
-                ref=outputs.get(key+'-ref',outputs['stock'])[0].float()
+                oracle=key.split('-')[0]+'-ref'
+                ref=outputs.get(oracle,outputs['stock'])[0].float() if not key.endswith('-ref') else outputs['stock'][0].float()
                 err=float(torch.linalg.vector_norm(y-ref)/torch.linalg.vector_norm(ref).clamp_min(1e-12))
-                if key+'-ref' in outputs and err>.02: raise ValueError((key,err))
+                if not key.endswith('-ref') and oracle in outputs and err>.02: raise ValueError((key,err))
                 yield dict(file=path.name,t=t,mode=mode,reader=key,us=statistics.median(vs),
                            ratio=statistics.median(a/b for a,b in zip(vs,times['stock'])),
-                           rel_l2=err,against='same codec' if key+'-ref' in outputs else 'stock',
+                           rel_l2=err,against='same codec' if not key.endswith('-ref') and oracle in outputs else 'stock',
                            samples=json.dumps(vs))
 
 
@@ -149,6 +158,9 @@ if __name__=='__main__':
     p.add_argument('--kinds',default='')
     p.add_argument('--modes',default='phg')
     p.add_argument('--repeats',type=int,default=9)
+    p.add_argument('--rows',nargs='+',type=int)
+    p.add_argument('--full-step',action='store_true')
+    p.add_argument('--sweep',action='store_true')
     p.add_argument('--compare',action='store_true')
     args=p.parse_args()
     torch.manual_seed(17)
