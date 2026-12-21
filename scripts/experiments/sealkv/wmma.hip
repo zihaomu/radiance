@@ -98,6 +98,8 @@ using Half2=_Float16 __attribute__((ext_vector_type(2)));
 struct Pages {
     const int *positions, *map;
     const uint16_t *live;
+    int pages;
+    bool striped;
 };
 
 __device__ __forceinline__ uint32_t signed_pairs(uint32_t w) {
@@ -136,20 +138,23 @@ struct Row {
     bool cold;
 
     __device__ __forceinline__ Row(const R4DArgs& a,Pages b,int physical,int offset,int len) {
-        auto page=[&](int id) { return (const uint8_t*)a.kv+size_t(id)*4*Width; };
+        const int page_bytes=mean && !b.striped ? 4*stride+4 : 4*Width;
+        auto page=[&](int id) { return (const uint8_t*)a.kv+size_t(id)*page_bytes; };
         const auto base=page(physical);
         const int logical=*(const int*)base, group=logical&~3;
         const int tok=logical*4+offset;
         cold=logical>=32 && group*4+16<=len-256;
-        data=base+(mean?72:4)+offset*stride;
+        data=base+(mean && b.striped?72:4)+offset*stride;
         const int slot=tok<128?tok:128+(tok-128)%2368;
         hot=b.live+(2496+slot)*512;
         if(cold) {
             scale=*(const uint32_t*)(data+stride-4);
             if constexpr (mean) {
+                auto rec=(const uint32_t*)(page(b.pages)+(group/4)*272);
                 #pragma unroll
-                for(int j=0;j<4;j++) words[j]=(const uint32_t*)(page(b.map[group+j])+8);
-                const uint32_t s=words[0][-1];
+                for(int j=0;j<4;j++)
+                    words[j]=b.striped?(const uint32_t*)(page(b.map[group+j])+8):rec+j*16;
+                const uint32_t s=b.striped?words[0][-1]:rec[64];
                 ks=__builtin_bit_cast(uint16_t,(__fp16)__uint_as_float(s<<16));
                 vs=__builtin_bit_cast(uint16_t,(__fp16)__uint_as_float(s&0xffff0000u));
             }
@@ -295,7 +300,8 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     }
     if(!call->scratch || call->scratch_bytes<r4d_decode_scratch(&r,sp,options)) return RAD_E_SCRATCH;
     auto s=(hipStream_t)stream;
-    sealwmma::Pages b{(const int*)t[4].data,(const int*)t[5].data,(const uint16_t*)t[6].data};
+    sealwmma::Pages b{(const int*)t[4].data,(const int*)t[5].data,(const uint16_t*)t[6].data,
+                      int(t[1].shape[0]),std::getenv("RADIANCE_SEAL_STRIPED")!=nullptr};
     auto run=[&](auto W) {
         hipLaunchKernelGGL((sealwmma::selected_wmma<decltype(W)::value>),
                            dim3(sp,1,n),dim3(32),0,s,r,b,sp);

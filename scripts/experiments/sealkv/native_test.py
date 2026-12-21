@@ -115,14 +115,19 @@ def test(kind):
         append(start,end)
         check(end,end-start)
         start=end
-    raw=kv.cpu().numpy()[table].reshape(blocks,-1)
+    flat=kv.cpu().numpy().ravel()
+    striped='RADIANCE_SEAL_STRIPED' in os.environ
+    size=stride*4+(72 if striped and kind!='A' else 4)
+    raw=flat[:blocks*size].reshape(blocks,size)[table]
     complete=(start-256)//16*16
     pages=raw[32:complete//4]
     words=pages[:,8:72].copy().reshape(-1,256)
     scales=pages[::4,4:8]
     np.testing.assert_array_equal(pages[:,:4].copy().view('i4').ravel(),np.arange(32,complete//4))
-    np.testing.assert_array_equal(pages[:,4 if kind=="A" else 72:].reshape(-1,stride),packed.rows[128:complete])
-    if kind!="A": np.testing.assert_array_equal(np.hstack((words,scales)),packed.records[8:complete//16,:260])
+    np.testing.assert_array_equal(pages[:,size-stride*4:].reshape(-1,stride),packed.rows[128:complete])
+    if kind!="A":
+        rec=np.hstack((words,scales)) if striped else flat[blocks*size:].reshape(-1,272)[8:complete//16,:260]
+        np.testing.assert_array_equal(rec,packed.records[8:complete//16,:260])
     append(8196,8204)
     # The last query of this verify batch changes a group's eligibility.
     # Vary only the three uncommitted rows, holding the query and selection fixed.
