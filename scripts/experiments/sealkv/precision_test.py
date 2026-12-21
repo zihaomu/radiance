@@ -36,7 +36,11 @@ def check(kind,case):
             pages=np.arange(32)
         elif case=='mixed':
             pages=np.r_[np.arange(32),np.arange(32,512)]
-        else:pages=rng.permutation(np.arange(32,1312))[:512]
+        else:
+            # Even row zero of a full prefill must see the entire group
+            # outside the BF16 tail, including the extended-tail experiment.
+            end=((n-t+1-api.TAIL)//16)*4
+            pages=rng.permutation(np.arange(32,end))[:512]
         sel[:,:len(pages)]=table[pages]
         used=torch.full((t,),len(pages)*4,dtype=torch.int32,device='cuda')
         idx=(pages[:,None]*4+np.arange(4)).ravel()
@@ -47,6 +51,7 @@ def check(kind,case):
         else:bind(api.lib.seal_attend,*inp,out)()
         y=out.float().cpu().numpy().reshape(t,8,256)
         assert np.isfinite(y).all()
+        assert (idx//16+1).max()*16<=pos[0]+1-api.TAIL
         cold=np.ones(len(idx),bool) if stock else idx>=128
         keys,values=np.where(cold[:,None,None],recon[idx],data[idx]).transpose(1,0,2)
         for r in sorted({0,t//2,t-1}):
@@ -67,5 +72,11 @@ if __name__=='__main__':
         w.writerow(['format','case','rows','probe','rel_l2','max_abs','ref_norm'])
         for kind in ('stock','a','b','d'):
             for case in ('cold','warm','mixed','zero','cancel'):
-                w.writerows(check(kind,case))
+                records=list(check(kind,case))
+                w.writerows(records)
+                for row in records:
+                    l2,peak=row[4:6]
+                    if case=='zero':assert peak==0,row
+                    elif case=='cancel':assert peak<=1/128,row
+                    else:assert l2<=.003 and peak<=1/128,row
                 f.flush()

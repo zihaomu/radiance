@@ -103,7 +103,8 @@ def ratios(rows):
     by=defaultdict(list)
     for r in rows:
         if r['kv']=='i4r' or key(r) not in ref: continue
-        by[(r['folder'],r['kv'],r['tail'],r['cards'],r['mtp'],r['length'])].append((ref[key(r)],r))
+        name=r['run'] if r['folder']=='gates' else r['folder']
+        by[(name,r['kv'],r['tail'],r['cards'],r['mtp'],r['length'])].append((ref[key(r)],r))
     for k,pairs in sorted(by.items()):
         out=dict(zip(('group','kv','tail','cards','mtp','length'),k))
         out.update(repeats=len(pairs),distinct_prompts=len({a['sha256'] for a,b in pairs}))
