@@ -161,8 +161,27 @@ struct Row {
         }
     }
 
-    template<bool Value,bool Mixed>
-    __device__ __forceinline__ Frag get(int t,int h) const {
+    // Four lanes share one page. The lanes jointly unpack its 256 K and
+    // 256 V mean channels instead of expanding both vectors four times.
+    template<bool Separate>
+    __device__ __forceinline__ void stage_means(Frag *stash,int c,int h,uint16_t *vm) const {
+        #pragma unroll
+        for(int j=0;j<8;j++) {
+            const int t=4*j+c%4,o=2*t+h;
+            Frag m={};
+            if(cold) m=expand<true>(0,0,words[t/8][o%16],t<16?ks:vs);
+            if constexpr (Separate) {
+                if(j>=4) {
+                    auto v=__builtin_bit_cast(v8s,m);
+                    #pragma unroll
+                    for(int i=0;i<8;i++) vm[(o-32)*8+i]=v[i];
+                } else stash[o]=m;
+            } else stash[o]=m;
+        }
+    }
+
+    template<bool Value,bool Mixed,int Shared>
+    __device__ __forceinline__ Frag get(int t,int h,const Frag *stash) const {
         const int o=2*t+h;
         if(Mixed && !cold) {
             const uint4 u=*(const uint4*)(hot+(Value?256:0)+o*8);
@@ -172,7 +191,12 @@ struct Row {
         if constexpr (Value && Width==214) w=signed_pairs(((const uint16_t*)(data+128))[o]);
         else w=((const uint32_t*)(data+(Value?128:0)))[o];
         uint32_t mu=0,ms=0;
-        if constexpr (mean) {
+        if constexpr (mean && Shared==2) {
+            return expand<false>(w,Value?scale>>16:scale&65535,0,0);
+        } else if constexpr (mean && Shared) {
+            auto x=expand<false>(w,Value?scale>>16:scale&65535,0,0);
+            return x+stash[(Value?32:0)+o];
+        } else if constexpr (mean) {
             mu=words[(Value?2:0)+t/8][o%16];
             ms=Value?vs:ks;
         }
@@ -182,7 +206,7 @@ struct Row {
 
 // D256 GQA8, one wave owns all eight heads and one split of the selected
 // pages. This matches the i4r PF16 partial/split ABI, including inactive splits.
-template<int Width>
+template<int Width,int Shared>
 __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits) {
     const int seq=blockIdx.z, sp=blockIdx.x, lane=threadIdx.x,c=lane&15,h=lane>>4;
     const int ctx=a.seqused_k[seq],ntl=(ctx+15)/16,tps=(ntl+splits-1)/splits;
@@ -201,15 +225,22 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
     v8f acc[16]={};
     float l_i=0,m_ref=-3.e38f;
     __shared__ __align__(16) uint16_t vt[256*24];
+    __shared__ Frag stash[Shared?4:1][Shared==2?32:64];
+    __shared__ uint16_t vm[Shared==2?4:1][256];
     #pragma unroll 1
     for(int tile=lo;tile<hi;tile++) {
         const int k0=tile*16,kk=min(k0+c,ctx-1);
         Row<Width> row(a,b,bt[kk/4],kk%4,len);
+        auto part=stash[Shared?c/4:0];
+        if constexpr (Shared) {
+            row.template stage_means<Shared==2>(part,c,h,vm[Shared==2?c/4:0]);
+            lds_barrier();
+        }
         auto stage=[&](auto mix) {
             constexpr bool mixed=decltype(mix)::value;
             #pragma unroll
             for(int t=0;t<16;t++) {
-                auto v=__builtin_bit_cast(v8s,row.template get<true,mixed>(t,h));
+                auto v=__builtin_bit_cast(v8s,row.template get<true,mixed,Shared>(t,h,part));
                 #pragma unroll
                 for(int j=0;j<8;j++) vt[(16*t+h*8+j)*24+c]=v[j];
             }
@@ -218,7 +249,7 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
             for(int t=0;t<16;t+=4) {
                 Frag keys[4];
                 #pragma unroll
-                for(int j=0;j<4;j++) keys[j]=row.template get<false,mixed>(t+j,h);
+                for(int j=0;j<4;j++) keys[j]=row.template get<false,mixed,Shared>(t+j,h,part);
                 sched_barrier();
                 #pragma unroll
                 for(int j=0;j<4;j++) result=D::wmma(keys[j],qs[t+j][lane],result);
@@ -226,6 +257,16 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
             return result;
         };
         v8f s=wave_any(!row.cold)?stage(std::true_type{}):stage(std::false_type{});
+        if constexpr (Shared==2) {
+            // Only two distinct means per half of a 16-key tile. Each result
+            // broadcasts to the four visible residual scores of its page.
+            v8f correction={};
+            #pragma unroll
+            for(int t=0;t<16;t++)
+                correction=D::wmma(stash[(c>>3)*2+(c&1)][t*2+h],qs[t][lane],correction);
+            #pragma unroll
+            for(int e=0;e<8;e++) s[e]+=correction[e/4];
+        }
         float sc[8],smax=-INFINITY;
         #pragma unroll
         for(int e=0;e<8;e++) {
@@ -241,12 +282,13 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
             m_ref=next;
         }
         uint32_t pw[4];
-        float sum=0;
+        float sum=0,mass[2]={};
         #pragma unroll
         for(int e=0;e<8;e+=2) {
             float p0=ex2(sc[e]-m_ref),p1=ex2(sc[e+1]-m_ref);
             pw[e/2]=D::pk(p0,p1);
             sum+=p0; sum+=p1;
+            if constexpr (Shared==2) mass[e/4]+=p0+p1;
         }
         l_i+=sum;
         auto prob=D::mk(make_uint2(pw[0],pw[1]),make_uint2(pw[2],pw[3]));
@@ -256,6 +298,15 @@ __global__ __launch_bounds__(32) void selected_wmma(R4DArgs a,Pages b,int splits
             const auto u=*(const uint4*)(vt+(16*t+c)*24+h*8);
             auto value=D::mk(make_uint2(u.x,u.y),make_uint2(u.z,u.w));
             acc[t]=D::wmma(value,prob,acc[t]);
+        }
+        if constexpr (Shared==2) {
+            auto weights=D::mk(make_uint2(D::pk(mass[0],mass[1]),0),make_uint2(0,0));
+            #pragma unroll
+            for(int t=0;t<16;t++) {
+                unsigned packed=vm[2*h][t*16+c]|(uint32_t(vm[2*h+1][t*16+c])<<16);
+                auto value=D::mk(make_uint2(packed,0),make_uint2(0,0));
+                acc[t]=D::wmma(value,weights,acc[t]);
+            }
         }
         lds_barrier();
     }
@@ -303,8 +354,18 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     sealwmma::Pages b{(const int*)t[4].data,(const int*)t[5].data,(const uint16_t*)t[6].data,
                       int(t[1].shape[0]),std::getenv("RADIANCE_SEAL_STRIPED")!=nullptr};
     auto run=[&](auto W) {
-        hipLaunchKernelGGL((sealwmma::selected_wmma<decltype(W)::value>),
-                           dim3(sp,1,n),dim3(32),0,s,r,b,sp);
+        constexpr int w=decltype(W)::value;
+        if constexpr(w!=261) {
+            if(std::getenv("RADIANCE_SEAL_MEAN_SPLIT")) {
+                hipLaunchKernelGGL((sealwmma::selected_wmma<w,2>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
+                return;
+            }
+            if(std::getenv("RADIANCE_SEAL_LDS_MEAN")) {
+                hipLaunchKernelGGL((sealwmma::selected_wmma<w,true>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
+                return;
+            }
+        }
+        hipLaunchKernelGGL((sealwmma::selected_wmma<w,false>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
     };
     if(width==261) run(std::integral_constant<int,261>{});
     else if(width==278) run(std::integral_constant<int,278>{});
