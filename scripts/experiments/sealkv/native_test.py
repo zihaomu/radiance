@@ -6,6 +6,8 @@ import numpy as np
 import torch
 from codec import FORMATS, bf16, pack, probs, rotate
 
+TAIL=int(os.environ.get("RADIANCE_SEAL_TAIL","256"))
+LIVE=2*(TAIL+2240)
 lib=C.CDLL(os.environ['SEAL_NATIVE'])
 stock=C.CDLL(str(Path(os.environ['SEAL_NATIVE']).with_name('libr4d.so')))
 
@@ -51,7 +53,7 @@ def test(kind):
     table=rng.permutation(blocks).astype('i4')
     bt=torch.from_numpy(table).cuda()
     kv=torch.full((blocks,1,4,stride+(1 if kind=="A" else 18)),0xff,dtype=torch.uint8,device='cuda')
-    live=torch.full((4992,512),float('nan'),device='cuda',dtype=torch.bfloat16)
+    live=torch.full((LIVE,512),float('nan'),device='cuda',dtype=torch.bfloat16)
     packed=pack(rotate(x),fmt)
     z,mu,inv=packed.read(np.arange(len(x)))
     decoded=rotate(z+mu[inv],inverse=True)
@@ -82,7 +84,7 @@ def test(kind):
             sel[i,:len(pick)]=table[pick]
             used.append(count)
             if i in (0,n//2,n-1):
-                cold=(ids>=128)&((ids//16+1)*16<=length-256)
+                cold=(ids>=128)&((ids//16+1)*16<=length-TAIL)
                 t=np.where(cold[:,None,None],decoded[ids],x[ids])
                 expected.append((i,bf16(probs(q[i]@t[:,0].T/16)@t[:,1])))
         out=torch.empty((n,2048),device='cuda',dtype=torch.bfloat16)
@@ -116,10 +118,10 @@ def test(kind):
         check(end,end-start)
         start=end
     flat=kv.cpu().numpy().ravel()
-    striped='RADIANCE_SEAL_STRIPED' in os.environ
+    striped='RADIANCE_SEAL_MEAN_PLANE' not in os.environ
     size=stride*4+(72 if striped and kind!='A' else 4)
     raw=flat[:blocks*size].reshape(blocks,size)[table]
-    complete=(start-256)//16*16
+    complete=(start-TAIL)//16*16
     pages=raw[32:complete//4]
     words=pages[:,8:72].copy().reshape(-1,256)
     scales=pages[::4,4:8]

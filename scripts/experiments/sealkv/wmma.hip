@@ -98,7 +98,7 @@ using Half2=_Float16 __attribute__((ext_vector_type(2)));
 struct Pages {
     const int *positions, *map;
     const uint16_t *live;
-    int pages;
+    int pages,tail;
     bool striped;
 };
 
@@ -143,10 +143,10 @@ struct Row {
         const auto base=page(physical);
         const int logical=*(const int*)base, group=logical&~3;
         const int tok=logical*4+offset;
-        cold=logical>=32 && group*4+16<=len-256;
+        cold=logical>=32 && group*4+16<=len-b.tail;
         data=base+(mean && b.striped?72:4)+offset*stride;
-        const int slot=tok<128?tok:128+(tok-128)%2368;
-        hot=b.live+(2496+slot)*512;
+        const int slot=tok<128?tok:128+(tok-128)%(b.tail+2112);
+        hot=b.live+(b.tail+2240+slot)*512;
         if(cold) {
             scale=*(const uint32_t*)(data+stride-4);
             if constexpr (mean) {
@@ -335,7 +335,7 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     if(n<1 || n>2048 || t[1].dtype!=RAD_U8 || t[1].rank!=4 ||
        t[1].shape[1]!=1 || t[1].shape[2]!=4 || t[1].stride[0]!=width*4 ||
        t[0].stride[0]!=2048 || t[7].stride[0]!=2048 || t[0].dtype!=RAD_BF16 ||
-       t[7].dtype!=RAD_BF16 || t[2].stride[0]!=513 || t[6].shape[0]!=4992 ||
+       t[7].dtype!=RAD_BF16 || t[2].stride[0]!=513 || (t[6].shape[0]!=4992 && t[6].shape[0]!=6528) ||
        t[6].stride[0]!=512 || t[6].dtype!=RAD_BF16) return RAD_E_INVAL;
     if(call->n_t==11 && (t[8].stride[0]!=4096 || t[8].dtype!=RAD_BF16 ||
        t[9].stride[0]!=2048 || (t[9].dtype!=RAD_I8 && t[9].dtype!=RAD_F8E4M3) ||
@@ -352,7 +352,8 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     if(!call->scratch || call->scratch_bytes<r4d_decode_scratch(&r,sp,options)) return RAD_E_SCRATCH;
     auto s=(hipStream_t)stream;
     sealwmma::Pages b{(const int*)t[4].data,(const int*)t[5].data,(const uint16_t*)t[6].data,
-                      int(t[1].shape[0]),std::getenv("RADIANCE_SEAL_STRIPED")!=nullptr};
+                      int(t[1].shape[0]),int(t[6].shape[0]/2)-2240,
+                      std::getenv("RADIANCE_SEAL_MEAN_PLANE")==nullptr};
     auto run=[&](auto W) {
         constexpr int w=decltype(W)::value;
         if constexpr(w!=261) {

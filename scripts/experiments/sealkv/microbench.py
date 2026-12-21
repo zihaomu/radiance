@@ -65,7 +65,7 @@ def bench(kind):
         kv=torch.empty((blocks,1,4,width),device='cuda',dtype=torch.uint8)
         positions=torch.arange(length,dtype=torch.int32,device='cuda')
         slots=bt[positions//4]*4+positions%4
-        live=torch.empty((4992,512),device='cuda',dtype=torch.bfloat16)
+        live=torch.empty((native.LIVE,512),device='cuda',dtype=torch.bfloat16)
 
         def write(s,t):
             off=s%period
@@ -91,7 +91,7 @@ def bench(kind):
                     pages=np.append(pages,end//4)
                 selected[i,:len(pages)]=table[pages]
             ids=(pages[:,None]*4+np.arange(4)).ravel()[:used[-1]]
-            cold=(ids>=128)&((ids//16+1)*16<=length-256)
+            cold=(ids>=128)&((ids//16+1)*16<=length-native.TAIL)
             if kind=='stock':
                 cold[:]=True
             rows=np.where(cold[:,None,None],decoded[ids%period],x[ids%period])

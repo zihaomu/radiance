@@ -9,16 +9,16 @@
 
 namespace {
 using namespace sealcodec;
-constexpr int sink=128, tail=256, ring=2368, header=72, pitch=258;
-__device__ int slot_for(int pos) {
-    return pos<sink ? pos : sink+(pos-sink)%ring;
+constexpr int sink=128, header=72, pitch=258;
+__device__ int slot_for(int pos,int tail) {
+    return pos<sink ? pos : sink+(pos-sink)%(tail+2112);
 }
 struct Cache {
     uint8_t *pool;
     uint16_t *live;
     const int *positions, *table;
     int n, row_bytes;
-    int pages;
+    int pages,tail;
     bool striped;
     __device__ int page_bytes() const {
         return row_bytes*4-(!striped && row_bytes!=261 ? 68:0);
@@ -35,7 +35,7 @@ struct Cache {
 __global__ void append_live(Cache a, const uint16_t *k, const uint16_t *v, const int *slots) {
     const int i=blockIdx.x, j=threadIdx.x, pos=a.positions[i];
     if (pos<0 || slots[i]<0) return;
-    auto dst=a.live+slot_for(pos)*512;
+    auto dst=a.live+slot_for(pos,a.tail)*512;
     const int role=j>>5,lane=j&31,col=lane*8;
     auto src=(role?v:k)+i*256+col;
     dst+=role*256+col;
@@ -46,20 +46,21 @@ __global__ void append_live(Cache a, const uint16_t *k, const uint16_t *v, const
     for(int t=0;t<8;t++) x[t]=fp(src[t]);
     r4d_i4r::flip<8>(x,r4d_i4r::sign_bits(col,8));
     r4d_fwht_wave<256>(x,lane);
-    for(int t=0;t<8;t++) ((__fp16*)(dst+2496*512))[t]=(__fp16)(x[t]*.0625f);
+    for(int t=0;t<8;t++) ((__fp16*)(dst+(a.tail+2240)*512))[t]=(__fp16)(x[t]*.0625f);
     // The first token of each page publishes its logical id even on reuse.
     if(!j && !(pos%4)) *(int*)a.page(slots[i]/4)=pos/4;
 }
 
 __global__ void close_groups(Cache a) {
     __shared__ float sums[16][256];
+    const int tail=a.tail;
     const int start=((a.positions[0]-tail)&~15)+int(blockIdx.x)*16;
     if(start<sink || start+16+tail>a.positions[a.n-1]+1) return;
     const int r=threadIdx.x/32, lane=threadIdx.x%32, role=blockIdx.y, word=role*32+lane;
     const bool plain=a.row_bytes==261;
     const int stride=plain?260:a.row_bytes-18;
     auto dst=a.logical((start+r)/4)+(plain || !a.striped?4:header)+(r%4)*stride;
-    auto src=a.live+slot_for(start+r)*512+role*256+lane*8;
+    auto src=a.live+slot_for(start+r,tail)*512+role*256+lane*8;
     float x[8];
     for(int j=0;j<8;j++) x[j]=fp(src[j]);
     uint32_t *mw=nullptr;
@@ -112,7 +113,7 @@ __global__ void attend_pages(Attention a) {
         auto page=a.cache.page(a.selected[t*a.sel_pitch+p]);
         const int logical=*(const int*)page;
         const int token=logical*4+wave, group=logical&~3;
-        const bool cold=token>=sink && (group+4)*4<=len-tail;
+        const bool cold=token>=sink && (group+4)*4<=len-a.cache.tail;
         float k[8],v[8],dot=0;
         if(cold) {
             const auto row=page+(Mean && a.cache.striped?header:4)+wave*stride;
@@ -133,7 +134,7 @@ __global__ void attend_pages(Attention a) {
             }
             for(int j=0;j<8;j++) dot+=rq[j]*k[j];
         } else {
-            auto src=a.cache.live+slot_for(token)*512+col;
+            auto src=a.cache.live+slot_for(token,a.cache.tail)*512+col;
             for(int j=0;j<8;j++) {
                 v[j]=fp(src[256+j]);
                 dot+=rawq[j]*fp(src[j]);
@@ -205,7 +206,7 @@ bool geometry(const RadTensor &pool,const RadTensor &live,int n) {
     return n>0 && n<=2048 && pool.dtype==RAD_U8 && pool.rank==4 && pool.shape[1]==1 &&
            pool.shape[2]==4 && (pool.shape[3]==261 || pool.shape[3]==214 || pool.shape[3]==278) &&
            pool.stride[0]==pool.shape[3]*4 && live.dtype==RAD_BF16 &&
-           live.shape[0]==2*(sink+ring) && live.stride[0]==512;
+           (live.shape[0]==4992 || live.shape[0]==6528) && live.stride[0]==512;
 }
 } // namespace
 
@@ -216,7 +217,8 @@ extern "C" int seal_store(const RadArgs *a, RadStream stream) {
     if(!geometry(t[5],t[6],n) || t[0].stride[0]!=256 || t[1].stride[0]!=256 ||
        t[0].dtype!=RAD_BF16 || t[1].dtype!=RAD_BF16) return RAD_E_INVAL;
     Cache c{(uint8_t*)t[5].data,(uint16_t*)t[6].data,(int*)t[2].data,(int*)t[4].data,
-            n,int(t[5].shape[3]),int(t[5].shape[0]),std::getenv("RADIANCE_SEAL_STRIPED")!=nullptr};
+            n,int(t[5].shape[3]),int(t[5].shape[0]),int(t[6].shape[0]/2)-2240,
+            std::getenv("RADIANCE_SEAL_MEAN_PLANE")==nullptr};
     auto s=(hipStream_t)stream;
     hipLaunchKernelGGL(append_live,dim3(n),dim3(64),0,s,c,(uint16_t*)t[0].data,
                        (uint16_t*)t[1].data,(int*)t[3].data);
@@ -232,7 +234,8 @@ extern "C" int seal_attend_slow(const RadArgs *a, RadStream stream) {
        t[0].dtype!=RAD_BF16 || t[7].dtype!=RAD_BF16 || t[2].stride[0]!=513 ||
        !a->scratch || a->scratch_bytes<int64_t(n)*8*splits*pitch*4) return RAD_E_INVAL;
     Cache c{(uint8_t*)t[1].data,(uint16_t*)t[6].data,(int*)t[4].data,(int*)t[5].data,
-            n,int(t[1].shape[3]),int(t[1].shape[0]),std::getenv("RADIANCE_SEAL_STRIPED")!=nullptr};
+            n,int(t[1].shape[3]),int(t[1].shape[0]),int(t[6].shape[0]/2)-2240,
+            std::getenv("RADIANCE_SEAL_MEAN_PLANE")==nullptr};
     Attention arg{c,(uint16_t*)t[0].data,(int*)t[2].data,(int*)t[3].data,513,splits,
                   (float*)a->scratch,(uint16_t*)t[7].data};
     const dim3 grid(splits,n*8);

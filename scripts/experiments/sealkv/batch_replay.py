@@ -89,7 +89,7 @@ def prepare(kind,x,bt,n):
     if kind=='stock':
         bind(api.stock.r4d_rad_kv_store_i4r,k,v,slots,kv)()
         return kv,None
-    live=torch.full((4992,512),float('nan'),dtype=torch.bfloat16,device='cuda')
+    live=torch.full((api.LIVE,512),float('nan'),dtype=torch.bfloat16,device='cuda')
     def push(s,e):
         bind(api.lib.seal_store,k[s:e],v[s:e],pos[s:e],slots[s:e],bt,kv,live)()
     for i in range(0,length-n,2048): push(i,min(i+2048,length-n))
