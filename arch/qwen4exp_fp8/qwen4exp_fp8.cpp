@@ -988,6 +988,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * 256, 4-token page rows at six and twelve queries a KV head read them, and so do libref
          * and libavx. */
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+#ifdef RAD_SEALKV_NATIVE
+        if (ctx->kv_dtype == RAD_DT_PLUGIN_BASE+101 || ctx->kv_dtype == RAD_DT_PLUGIN_BASE+102) {
+            if (g.head_dim!=256 || g.n_head!=8 || g.n_head_kv!=1 || g.max_seqs!=1 ||
+                g.max_tok>2048 || g.world!=2 || g.act_dtype!=RAD_BF16)
+                return RAD_E_UNSUPPORTED;
+            // 68 B of a striped mean record and a 4-byte logical page id per page.
+            g.seal_row = ctx->kv_dtype == RAD_DT_PLUGIN_BASE+101 ? 278 : 214;
+            fd.dtype = RAD_U8;
+            fd.state_dim[0] = g.seal_row;
+        }
+#endif
         if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) && g.head_dim != 256) {
             fprintf(stderr, "radiance: --kv-cache-dtype %s: the rotated cache's attention rows "
                             "are at head_dim 256, this model's is %lld; i8 is the 8-bit cache\n",
@@ -999,6 +1010,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The MTP head's layer shares this group. */
         m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
         g.kv_dtype = rad_dtype_name(fd.dtype);
+#ifdef RAD_SEALKV_NATIVE
+        // Ordinary rows stay declared for the projection prologue. Only seal_store
+        // and seal_attend are permitted to touch the U8 pool in this mode.
+        if (g.seal_row) g.kv_dtype = "bf16";
+#endif
         /* Which of the model's KV heads this rank holds, so a parcel can be sliced between
          * layouts (engine_kv.cpp, resolve_head_span): with fewer KV heads than attention ranks a
          * head is replicated over attn_world / n_head_kv_all ranks (Geom::kv_off), else the
@@ -1106,6 +1122,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     } else {
         m.span_on = ctx->max_mixed_tok > 0 && ctx->max_mixed_tok < g.max_tok &&
                     g.max_tok > m.piece_rows;
+#ifdef RAD_SEALKV_NATIVE
+        if (g.seal_row) m.span_on = false;
+#endif
         /* Only where the blocks issue their own all-reduce at a step wider than a pass: at two
          * ranks the gated residual's fused write takes every step's (ar_exact_write_rows), so such
          * a step runs serially. PID token gates require full-batch step order on decode and mixed
@@ -1599,6 +1618,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  * sparse row's launch at every context, so that kernel is exercised on every
                  * step. */
                 lay.attn.qsa_exact_to = m.qsacfg.budget + m.qsacfg.ratio - 1;
+#ifdef RAD_SEALKV_LAB
+                if (std::getenv("RADIANCE_SEAL_VIEW")) lay.attn.qsa_exact_to = 0;
+#endif
                 /* At or below that bound the indexer scores nothing (AttnGatedQ::qsa_use): a
                  * row alone in its sequence is at the context's last position on this model (a
                  * plain decode row; the core's and the card's `seqused` is its position + 1), and
@@ -2047,6 +2069,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.mtp.attn.qsa_sequ     = m.qsaw.sequ;
             m.mtp.attn.qsa_topk     = m.qsacfg.topk;
             m.mtp.attn.qsa_exact_to = m.qsacfg.budget + m.qsacfg.ratio - 1;
+#ifdef RAD_SEALKV_LAB
+            if (std::getenv("RADIANCE_SEAL_VIEW")) m.mtp.attn.qsa_exact_to = 0;
+#endif
             /* As the trunk's layers: a round's row is the head's context's last position
              * (ADV_ROUND), and the history pass is one row only where it commits one. */
             m.mtp.attn.qsa_table_rows = true;

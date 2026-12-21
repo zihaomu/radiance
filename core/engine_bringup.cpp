@@ -1218,6 +1218,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
+#ifdef RAD_SEALKV_NATIVE
+                : cfg_.kv_cache_dtype == "seal-b" ? RAD_DT_PLUGIN_BASE + 101
+                : cfg_.kv_cache_dtype == "seal-d" ? RAD_DT_PLUGIN_BASE + 102
+#endif
                 : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
                 : cfg_.kv_cache_dtype == "i6r" ? RAD_I6R
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
@@ -1417,6 +1421,36 @@ int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
     (void)rad_tools_probe(plugins_, meta_, &arch_probe_, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+#ifdef RAD_SEALKV_NATIVE
+    if (cfg_.kv_cache_dtype == "seal-b" || cfg_.kv_cache_dtype == "seal-d") {
+        if (!meta_.arch_id || std::strcmp(meta_.arch_id,"qwen4exp") ||
+            cfg_.tp!=2 || cfg_.max_seqs!=1 || cfg_.max_tok>2048 ||
+            cfg_.kv_resident || cfg_.prefix_cache || cfg_.prefix_cache_mib ||
+            cfg_.n_spec<0 || (cfg_.n_spec!=0 && cfg_.n_spec!=3) ||
+            std::getenv("RADIANCE_SEAL_VIEW") || std::getenv("RADIANCE_SEAL_CAPTURE")) {
+            RAD_ERR("seal-b/d requires Qwen4 TP2 B1, MTP0/3, <=2048 rows, no prefix or KV streaming");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+#endif
+#ifdef RAD_SEALKV_LAB
+    const char* view = std::getenv("RADIANCE_SEAL_VIEW");
+    const bool capture = std::getenv("RADIANCE_SEAL_CAPTURE") != nullptr;
+    if (view || capture) {
+        const bool valid = !view || (view[0] && std::strchr("RABCDE", view[0]) &&
+            (!view[1] || (view[0] != 'R' && view[1] == '0' && !view[2])));
+        if (!valid || !meta_.arch_id || std::strcmp(meta_.arch_id, "qwen4exp") ||
+            cfg_.tp != 2 || cfg_.max_seqs != 1 || cfg_.max_tok > 2048 ||
+            cfg_.prefix_cache || cfg_.kv_resident || !cfg_.profile_ops ||
+            !std::getenv("RADIANCE_DEBUG_QSA_EAGER") ||
+            ((capture || (view && view[0] != 'R')) && cfg_.kv_cache_dtype != "bf16") ||
+            (view && (cfg_.max_ctx <= 0 || cfg_.max_ctx > 40960))) {
+            RAD_ERR("SealKV lab requires Qwen4 TP2, B1, <=2048 rows, profile-ops, eager QSA, "
+                    "no prefix/streaming, BF16 for capture or A-E, <=40K for view R/A-E");
+            return RAD_E_INVAL;
+        }
+    }
+#endif
     if (cfg_.kv_resident > 0 && arch_probe_.kv_stream_ok == 0) {
         cfg_.kv_resident = 0;
         decide("--kv-resident", "0",

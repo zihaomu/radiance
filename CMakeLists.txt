@@ -319,6 +319,10 @@ else()
 endif()
 
 add_subdirectory(vendor)
+option(RAD_SEALKV_NATIVE "Qwen4 TP2 experimental paged KV on gfx1201" OFF)
+if(RAD_SEALKV_NATIVE AND (NOT RAD_HIP_FOUND OR NOT RAD_GPU_TARGETS STREQUAL "gfx1201"))
+  message(FATAL_ERROR "RAD_SEALKV_NATIVE requires HIP and RAD_GPU_TARGETS=gfx1201")
+endif()
 add_subdirectory(core)
 # Kernel plugins, one root directory each. Each holds its kernels, row table and layouts and links
 # only rad_abi, exactly like a plugin written out of tree.
@@ -373,6 +377,9 @@ add_subdirectory(arch)
 # spechub: the linear-MTP coupling kernels (--draft-coupling). Built by default; without the flag
 # no op resolves to its rows.
 add_subdirectory(plugin/spechub)
+if(RAD_SEALKV_NATIVE)
+  add_subdirectory(scripts/experiments/sealkv)
+endif()
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
 add_subdirectory(tools)

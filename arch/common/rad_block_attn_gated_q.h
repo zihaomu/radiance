@@ -147,6 +147,24 @@ struct AttnGatedQ {
     int64_t    fused_rows = 0;                               /* widest T the fused ops take */
     rad_op     op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op     op_attn = 0, op_kv_store = 0, op_gq = 0;
+#ifdef RAD_SEALKV_NATIVE
+    rad_op op_seal_store=0, op_seal_attn=0;
+    bool seal_gate=false;
+    rad_buf live_kv=0;
+    void store_seal(RadCtx* c, const RadBatch* batch) const {
+        const auto* kb = kv_batch(batch,kv);
+        if (!kb || kb->stream || !kb->block_table || !kb->slot_mapping ||
+            !batch->positions || batch->n_seq!=1 || batch->n_tok>2048) {
+            rad_step_fail(c,"SealKV requires a single contiguous prefill or linear decode");
+            return;
+        }
+        const int64_t t=batch->n_tok;
+        RAD_ISSUE_N(c,op_seal_store,t,brows(w.k,t),brows(w.v,t),
+                    praw(batch->positions,RAD_I32,t),praw(kb->slot_mapping,RAD_I32,t),
+                    praw(kb->block_table,RAD_I32,kb->block_table_pitch),
+                    kv_cache(kv,layer),RAD_B(live_kv));
+    }
+#endif
     rad_op     op_attn_gq = 0;          /* attn_paged + gate_quant_fp8 or gate_had_quant_i8g */
     rad_op     op_attn_gq_dense = 0;    /* dense attn_paged + gate_had_quant_i8g (when supported) */
     /* Tree verification (rad_drafter_tree): `attn_paged_tree` over a step's decode rows, which
@@ -284,6 +302,13 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                  const Src& src, bool fold, bool add_out,
                            int ar_in, bool ar_out_) {
     g = geom; w = wire; layer = l;
+#ifdef RAD_SEALKV_NATIVE
+    if (g.seal_row) {
+        qsa_exact_to=0;
+        qsa_table_rows=false;
+        if(!qsa_sel || !qsa_sequ || qsa_topk!=512 || kv_block!=4) return RAD_E_UNSUPPORTED;
+    }
+#endif
     ar_out = ar_out_; kv = group; n_rot = rotary_dim;
 
     const int64_t q_dim  = g.q_dim();
@@ -772,6 +797,29 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * view's plain gemm_nt has no layout in the default libraries, so declaring it for every
      * container stops startup (#587). Every other encoding, and the drafter's same-leaf siblings,
      * declare exactly what the tree declares. */
+#ifdef RAD_SEALKV_NATIVE
+    if (g.seal_row) {
+        if (!rad_op_declared(b,"seal_store") || !rad_op_declared(b,"seal_attend"))
+            return RAD_E_UNSUPPORTED;
+        live_kv=decl_b(b,nm.f("blk.%d.seal_live",l),RAD_BF16,{2496,512},RAD_BUF_PERSIST);
+        op_seal_store=rw(b,RAD_OP(b,"seal_store",
+                RAD_PARAMS(RAD_RANGE("M",1,g.max_tok),RAD_INT("row_bytes",g.seal_row)),
+                RAD_NOWEIGHTS),{w.k,w.v},{live_kv});
+        seal_gate=op_attn_gq && !std::getenv("RADIANCE_SEAL_SEPARATE_GATE");
+        if (seal_gate) {
+            op_seal_attn=rw(b,RAD_OP(b,"seal_attend_gate",
+                    RAD_PARAMS(RAD_RANGE("M",1,g.max_tok),RAD_INT("row_bytes",g.seal_row)),
+                    RAD_NOWEIGHTS),{w.q,qsa_sel,qsa_sequ,live_kv,w.qg},
+                    {w.attn.x,w.attn.cq(),w.attn.cs()});
+        } else {
+            op_seal_attn=rw(b,RAD_OP(b,"seal_attend",
+                    RAD_PARAMS(RAD_RANGE("M",1,g.max_tok),RAD_INT("row_bytes",g.seal_row)),
+                    RAD_NOWEIGHTS),{w.q,qsa_sel,qsa_sequ,live_kv,w.qg},{w.attn.x});
+        }
+        if(!op_seal_store || !op_seal_attn || !live_kv) return RAD_E_UNSUPPORTED;
+        op_attn_gq=op_attn_gq_dense=op_fused_kv=0;
+    }
+#endif
     o.plain_bf16_view = src.o && rad_lora_source_targeted(b, src.o);
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x,
@@ -869,6 +917,9 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
                   RAD_NONE);
         return;
     }
+#ifdef RAD_SEALKV_NATIVE
+    if (op_seal_store) { store_seal(c,batch); return; }
+#endif
     store_cache(c, kvb, slot, T);
 }
 
@@ -1025,6 +1076,10 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     }
 
+#ifdef RAD_SEALKV_NATIVE
+    if (op_seal_store) store_seal(c,batch);
+    else
+#endif
     if (!fused_kv && !folded_stream) store_cache(c, kvb, slot, T);
     if (side) side->at(0);
 
@@ -1131,6 +1186,24 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         brow_slice(w.attn.cq(), off, rows, qw),
                         brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
         }
+#ifdef RAD_SEALKV_NATIVE
+    } else if (op_seal_attn) {
+        if (!sparse || by_table || !table || batch->n_seq!=1) {
+            rad_step_fail(c,"SealKV requires per-query QSA selection");
+            return;
+        }
+        if (seal_gate) {
+            RAD_ISSUE_N(c,op_seal_attn,T,brows(w.q,T),kv_cache(kv,layer),
+                        sel_rows(0,T),sequ_rows(0,T),praw(batch->positions,RAD_I32,T),
+                        praw(table,RAD_I32,tpitch),RAD_B(live_kv),brows(w.attn.x,T),
+                        brows(w.qg,T),brows(w.attn.cq(),T),brows(w.attn.cs(),T));
+            dense_gated=true;
+        } else {
+            RAD_ISSUE_N(c,op_seal_attn,T,brows(w.q,T),kv_cache(kv,layer),
+                        sel_rows(0,T),sequ_rows(0,T),praw(batch->positions,RAD_I32,T),
+                        praw(table,RAD_I32,tpitch),RAD_B(live_kv),brows(w.attn.x,T));
+        }
+#endif
     } else if (sparse) {
         const int64_t chunk = qsa_rows();
         const int64_t qw = g.q_dim();

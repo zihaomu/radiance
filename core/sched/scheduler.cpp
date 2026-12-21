@@ -4173,6 +4173,15 @@ int Scheduler::commit(StepResult& res) {
             }
             s.conv_cursor = (int32_t)((s.conv_cursor + 1 + a) % (W ? W : 1));
             r.n_accepted = a;
+#ifdef RAD_SEALKV_NATIVE
+            // The device may already be filling the following batch. Record the
+            // host proposal used for this commit, before advancing the sequence.
+            if (e.n_spec==3 && !r.output.empty() && std::getenv("RADIANCE_SEAL_DRAFT")) {
+                std::fprintf(stderr,"seal verify %llu %zu %d %d %d %d %d\n",
+                    (unsigned long long)e.seq,r.output.size(),int(r.output.back()),
+                    int(s.draft[0]),int(s.draft[1]),int(s.draft[2]),int(a));
+            }
+#endif
 
             /* Accepted drafts first, then the verified token: the sink is a stream, so order here
              * is order in the client's text.

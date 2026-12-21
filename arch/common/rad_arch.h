@@ -1040,6 +1040,9 @@ struct Geom {
      * deployment choice. Must be spelled as `rad_dtype_name` gives it, because the attention and
      * kv_store rows band on it verbatim. */
     const char* kv_dtype = "bf16";
+#ifdef RAD_SEALKV_NATIVE
+    int seal_row = 0;
+#endif
     /* The linears are plain bf16 weights read by `gemm_nt`, in a model built from the fp8 blocks
      * (rad_linear.h): a dense bf16 checkpoint converted without a quantising recipe. Producers in
      * front of a linear then quantise nothing, so an `ActQ` is its bf16 plane alone. A model-wide

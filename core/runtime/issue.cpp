@@ -25,6 +25,9 @@
 #include "wtab.h"
 
 #include <cstring>
+#ifdef RAD_SEALKV_LAB
+#include "../../scripts/experiments/sealkv/capture.h"
+#endif
 
 namespace rad {
 
@@ -1212,6 +1215,13 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * between hold and release can wait on a weight stuck behind a yielding list. */
     const bool hold = staging_ && p.collective && dom == RAD_DOMAIN_DEVICE;
     const RadArgs* la = &ip.args;
+#ifdef RAD_SEALKV_LAB
+    seallab::Overlay overlay;
+    if (!rec_ && ip.row && ip.row->info && dom == RAD_DOMAIN_DEVICE) {
+        const int rc = seallab::capture(ip.row->info->name, la, cur_stream(), rank(), overlay);
+        if (rc < 0) return abort_step(h, b, dom, ip, n, rc);
+    }
+#endif
     RadArgs gate_args;
     if (hold) {
         const int hs = rad_link_hold(cur_stream(), 1);
