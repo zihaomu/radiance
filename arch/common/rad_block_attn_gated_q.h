@@ -271,6 +271,11 @@ struct AttnGatedQ {
          * the selection; it keeps the selection at every context. */
         if (!kvb || kvb->stream || !kvb->block_table || !kvb->seqused) return kQsaSelect;
         if (!qsa_within(batch, kvb)) return kQsaSelect;
+#ifdef RAD_SEALKV_NATIVE
+        // A short B1 step has a common exact prefix, but each row still
+        // needs its own causal length. Reuse the indexer's exact selection.
+        if(op_seal_attn) return kQsaOnce;
+#endif
         /* One row a sequence is the sparse row at every context: over the table where the
          * architecture vouches for it, else over a selection. */
         if (batch->n_tok == batch->n_seq)
@@ -304,7 +309,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     g = geom; w = wire; layer = l;
 #ifdef RAD_SEALKV_NATIVE
     if (g.seal_row) {
-        qsa_exact_to=0;
+        if(!std::getenv("RADIANCE_SEAL_SHORT_ONCE")) qsa_exact_to=0;
         qsa_table_rows=false;
         if(!qsa_sel || !qsa_sequ || qsa_topk!=512 || kv_block!=4) return RAD_E_UNSUPPORTED;
     }
@@ -1114,7 +1119,11 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                                  qsa_exact_to > 0 && reach <= qsa_exact_to;
     const bool ring_bound = ring_addressed && !covered_prefill && !kv_stage_layer(c, kv, kvb, layer);
     const bool    sparse = qsa_sel && qsa_sequ &&
-                           (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
+                           (
+#ifdef RAD_SEALKV_NATIVE
+                            op_seal_attn ||
+#endif
+                            ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
                             reach > qsa_exact_to);
     /* At or below the bound a step of one row a sequence has no selection (qsa_use): the sparse
      * row reads the sequence's own block table and length, which is what qsa_select would have

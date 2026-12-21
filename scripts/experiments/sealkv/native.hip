@@ -121,16 +121,16 @@ __global__ void attend_pages(Attention a) {
             unpack<4>(row,lane,float(scales[0]),k);
             unpack<V>(row+128,lane,float(scales[1]),v);
             if constexpr (Mean) {
-            const auto rec=a.cache.record(group);
-            auto ms=(const uint16_t*)(a.cache.striped?a.cache.logical(group)+4:rec+256);
-            uint32_t mk=a.cache.striped ? ((const uint32_t*)(a.cache.logical(group+lane/16)+8))[lane%16] :
-                                          ((const uint32_t*)rec)[lane];
-            uint32_t mv=a.cache.striped ? ((const uint32_t*)(a.cache.logical(group+2+lane/16)+8))[lane%16] :
-                                          ((const uint32_t*)rec)[32+lane];
-            for(int j=0;j<8;j++) {
-                k[j]+=float(int((mk>>(4*j))&15)-8)*fp(ms[0]);
-                v[j]+=float(int((mv>>(4*j))&15)-8)*fp(ms[1]);
-            }
+                const auto rec=a.cache.record(group);
+                auto ms=(const uint16_t*)(a.cache.striped?a.cache.logical(group)+4:rec+256);
+                uint32_t mk=a.cache.striped ? ((const uint32_t*)(a.cache.logical(group+lane/16)+8))[lane%16] :
+                                              ((const uint32_t*)rec)[lane];
+                uint32_t mv=a.cache.striped ? ((const uint32_t*)(a.cache.logical(group+2+lane/16)+8))[lane%16] :
+                                              ((const uint32_t*)rec)[32+lane];
+                for(int j=0;j<8;j++) {
+                    k[j]+=float(int((mk>>(4*j))&15)-8)*fp(ms[0]);
+                    v[j]+=float(int((mv>>(4*j))&15)-8)*fp(ms[1]);
+                }
             }
             for(int j=0;j<8;j++) dot+=rq[j]*k[j];
         } else {
@@ -206,15 +206,19 @@ bool geometry(const RadTensor &pool,const RadTensor &live,int n) {
     return n>0 && n<=2048 && pool.dtype==RAD_U8 && pool.rank==4 && pool.shape[1]==1 &&
            pool.shape[2]==4 && (pool.shape[3]==261 || pool.shape[3]==214 || pool.shape[3]==278) &&
            pool.stride[0]==pool.shape[3]*4 && live.dtype==RAD_BF16 &&
+           live.rank==2 && live.shape[1]==512 && live.stride[1]==1 &&
            (live.shape[0]==4992 || live.shape[0]==6528) && live.stride[0]==512;
 }
 } // namespace
 
 extern "C" int seal_store(const RadArgs *a, RadStream stream) {
-    if(a->n_t!=7) return RAD_E_INVAL;
+    if(!a || !a->t || a->n_t!=7) return RAD_E_INVAL;
     auto t=a->t;
     int n=int(t[0].shape[0]);
-    if(!geometry(t[5],t[6],n) || t[0].stride[0]!=256 || t[1].stride[0]!=256 ||
+    if(t[2].dtype!=RAD_I32 || t[3].dtype!=RAD_I32 || t[4].dtype!=RAD_I32 ||
+       t[2].stride[0]!=1 || t[3].stride[0]!=1 || t[4].stride[0]!=1 ||
+       t[2].shape[0]<n || t[3].shape[0]<n || t[1].shape[0]<n ||
+       !geometry(t[5],t[6],n) || t[0].stride[0]!=256 || t[1].stride[0]!=256 ||
        t[0].dtype!=RAD_BF16 || t[1].dtype!=RAD_BF16) return RAD_E_INVAL;
     Cache c{(uint8_t*)t[5].data,(uint16_t*)t[6].data,(int*)t[2].data,(int*)t[4].data,
             n,int(t[5].shape[3]),int(t[5].shape[0]),int(t[6].shape[0]/2)-2240,
@@ -227,7 +231,7 @@ extern "C" int seal_store(const RadArgs *a, RadStream stream) {
 }
 
 extern "C" int seal_attend_slow(const RadArgs *a, RadStream stream) {
-    if(a->n_t!=8 && a->n_t!=11) return RAD_E_INVAL;
+    if(!a || !a->t || (a->n_t!=8 && a->n_t!=11)) return RAD_E_INVAL;
     auto t=a->t;
     const int n=int(t[0].shape[0]), splits=n<=32 ? 32 : n<=256 ? 8 : 2;
     if(!geometry(t[1],t[6],n) || t[0].stride[0]!=2048 || t[7].stride[0]!=2048 ||

@@ -2,7 +2,7 @@
 
 These optional experiments use the Qwen4 IQR-V4 weights unchanged. The CPU oracle and AMD code
 test the effect of subtracting a quantized block mean before coding the residual. The only
-Trellis KV implementation here is an offline encoder. Neither HIP format uses Trellis for KV.
+Trellis KV implementation here is an offline encoder. No HIP format uses Trellis for KV.
 
 ## Native cache
 
@@ -22,38 +22,61 @@ build-seal/bin/radiance --config scripts/experiments/sealkv/qwen4.yaml
 ```
 
 The example assumes that the intended devices have already been selected. Check the startup log for
-`seal_store_d256` and `seal_attend_gate_d256_gqa8`. The supplied configuration uses a 40K window for
+`seal_store_d256` and `seal_attend_gate_wmma_d256_gqa8`. The supplied configuration uses a 40K window for
 the first tests. Use a separate config for the long-window tests.
 
 | kv-cache-dtype | Cold K/V | Row bytes | Four rows including metadata | Pool bytes/token/head |
 |---|---|---:|---:|---:|
 | i4r | rotated 4/4 | 260 | 1040 | 260 |
+| seal-a | protected rotated 4/4 | 260 | 1044 | 261 |
 | seal-b | centered rotated 4/4 | 260 | 1112 | 278 |
 | seal-d | centered rotated 4/2 | 196 | 856 | 214 |
 
 The native pool is an opaque U8 paged group with a declared byte width. The first four bytes of
-each page hold the logical page number. The next four hold the BF16 K/V mean scales on the first
+each page hold the logical page number. A starts its rows immediately after the id. For B and D,
+the next four bytes hold the BF16 K/V mean scales on the first
 page of each group. The next 64 hold one quarter of the signed INT4 mean vector, biased by 8.
 Pages 0 and 1 carry K, pages 2 and 3 carry V, in logical order. The four rows start at byte 72.
 Each row ends in two FP16 scales. The device uses the physical block table for every quarter.
 The portable oracle omits the per-page logical id and keeps the mean as a contiguous 272-byte
 record. The native test checks agreement after undoing this layout change.
 
-Each layer also uses 2,496 BF16 rows for the sink and a circular append buffer. Its 2,368 ring
-slots cover the tail, an entire prefill step, an incomplete group and the verification window.
-There are 128 permanent sink positions. A group [s,s+16) becomes readable in compressed form
-when s >= 128 and s+16 <= query_position+1-256. Earlier queries read raw BF16, even in the same
-prefill launch. A draft crossing a boundary can only precompute a group from older committed
-rows. Its presence is never taken as proof that a group is visible. Rejected positions are
-overwritten on append. Slot mapping and sequence positions determine ownership. Batch and
-prefix reuse would require additional per-sequence ownership and reclamation rules.
+Each layer retains a BF16 sink of 128 tokens and a BF16 ring of T + 2,112 tokens. T defaults to
+256. Set `RADIANCE_SEAL_TAIL=1024` for the longer quality experiment. Group [s, s+16) becomes
+cold when s >= 128 and s+16 <= position+1-T. Visibility is checked independently for every row,
+even when the same launch closes multiple groups. Rejected draft positions are overwritten.
+A second view of just the live region holds the signed Walsh-Hadamard transform in FP16 for
+WMMA. Total live bytes per layer are `2 * (T+2240) * 1024`. Closing a group always reads the
+original BF16. Count both views in memory measurements. Batch sharing would require per-sequence
+ownership and reclamation.
 
-The reader accumulates protected and compressed values in separate bases. It converts the
-rotated numerator back before merging split softmax states. The merged output can go through the
-fused sigmoid gate and GQ or GHQ activation quantization. Set
-`RADIANCE_SEAL_SEPARATE_GATE=1` for the unfused reference. The fused row is named
-`seal_attend_gate_d256_gqa8`. The scratch budget is 32.25 MiB. Compare the full memory ledger,
-including the persistent ring and scratch, before making any capacity claim.
+A wave handles all eight query heads of one selected table and one split. The cold-only path
+avoids the per-lane branches needed for a mixed tile. K and V share one basis with the projected
+live view, which allows a single online softmax, FP16 normalized partials, and one inverse
+transform in the stock split reducer. The scalar oracle applies raw Q to BF16 live K and
+accumulates the live and rotated contributions separately. Expect FP rounding differences.
+The plugin reserves 32.25 MiB of shared scratch. No full-history expanded cache is created.
+
+### Optional experiments
+
+Set a variable to 1 to enable the corresponding experiment. Unset it to disable it. Start a
+fresh process for each change. The plugin is opt-in and the received cache never changes format
+during a session. Check the startup bindings and keep the launch environment with the results.
+
+| Variable | Effect |
+|---|---|
+| `RADIANCE_SEAL_READER=scalar` | Select the first-generation oracle. The default is `wmma`. |
+| `RADIANCE_SEAL_SEPARATE_GATE` | Run sigmoid and activation quantization after the plain merge. |
+| `RADIANCE_SEAL_PAIR` | Interleave Q dimensions once, decode low and high code pairs, undo the V permutation in LDS. |
+| `RADIANCE_SEAL_MEAN_PLANE` | Pack complete-group means in a logical plane inside the existing B1 allocation. |
+| `RADIANCE_SEAL_LDS_MEAN` | Decode the means once per four-row page into LDS. |
+| `RADIANCE_SEAL_MEAN_SPLIT` | Apply K means before softmax, then weight V means by the visible probability mass per page. |
+| `RADIANCE_SEAL_GROUP_PAGES` | Sort full pages in groups of 32, preserving any partial last page. |
+| `RADIANCE_SEAL_SPLITS` | Force 1–64 splits when the requested layout fits scratch. Meant for fixed shapes. |
+| `RADIANCE_SEAL_SHORT_ONCE` | Share the exact short-prefix selection across layers while retaining per-query lengths. |
+
+The two shared-mean modes are mutually exclusive. The paired decoder uses the original striped
+layout and direct means. The ordinary i4r path is unchanged when the experimental flags are off.
 
 ## Independent tests
 
@@ -148,3 +171,26 @@ quantize the same normalized FP16 vectors with the scalar codec and restore thei
 scales. These normalization controls are offline probes. Their extra scales and half-head
 duplication are excluded from the native layout. D's ordinary CPU timing packs all complete
 groups. Compare the Viterbi time to the matched Dnorm control for the same selected rows.
+
+### Replay a diagnostic capture
+
+In the separate lab build set `RADIANCE_SEAL_CAPTURE` to a writable directory,
+`RADIANCE_SEAL_BATCH_TRACE=1` and `RADIANCE_DEBUG_QSA_EAGER=1`. Capture an uncached BF16
+TP2 request on the full 1M window. QBT1 contains the step's positions, sparse selection,
+physical table, BF16 queries and only the touched groups. It skips repeated padding in draft
+steps. Plain, GHQ and GQ modes use p, h and g. The gate input in isolated replays is seeded;
+end-to-end runs use the model's own gate and projection.
+
+```bash
+python3 trace_stats.py "$CAPTURE" "$OUT/trace.csv"
+python3 batch_replay.py "$CAPTURE" "$OUT/real.csv" --pattern 'r0-l05-n131072-t2048.qbt' \
+  'r0-l05-n1046528-t2048.qbt' --kinds abd --compare --modes phg
+python3 rotation_test.py "$CAPTURE" "$OUT/rotation.csv"
+python3 precision_test.py "$OUT/precision.csv"
+python3 calibrate.py "$CAPTURE" "$OUT/calibration.csv"
+```
+
+Use `--sweep` for per-shape splits and `--full-step` for full captured queries only.
+`native_report.py` consumes the archived workspace runner layout. Keep baseline and candidate
+servers on the same pair with the same prompt hash and generated length. Single-prompt screens
+cannot establish release parity.

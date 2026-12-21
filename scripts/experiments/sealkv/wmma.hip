@@ -76,7 +76,7 @@ int finish_wmma(const RadArgs& call,const R4DArgs& r,int sp,hipStream_t s) {
 
 // Test-only launch with *real* i4r bytes. No Seal layout is accepted.
 extern "C" int seal_identity_i4r(const RadArgs* call,RadStream stream) {
-    if(!call || (call->n_t!=8 && call->n_t!=11) || !call->scratch ||
+    if(!call || !call->t || (call->n_t!=8 && call->n_t!=11) || !call->scratch ||
        call->t[1].stride[0]!=1040 || call->t[2].stride[0]!=513) return RAD_E_INVAL;
     auto r=qsa_args(*call);
     const int sp=r4d_decode_splits(&r,16);
@@ -385,9 +385,15 @@ __global__ void group_pages(R4DArgs a,int bytes,int *out) {
 } // namespace sealwmma
 
 extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
-    if(!call || (call->n_t!=8 && call->n_t!=11)) return RAD_E_INVAL;
+    if(!call || !call->t || (call->n_t!=8 && call->n_t!=11)) return RAD_E_INVAL;
     auto t=call->t;
     int n=int(t[0].shape[0]),width=int(t[1].shape[3]);
+    for(int i=0;i<call->n_t;i++) if(!t[i].data) return RAD_E_INVAL;
+    for(int i=2;i<=5;i++) if(t[i].dtype!=RAD_I32) return RAD_E_DTYPE;
+    if(t[2].shape[0]<n || t[3].shape[0]<n || t[4].shape[0]<n ||
+       t[3].stride[0]!=1 || t[4].stride[0]!=1 || t[5].stride[0]!=1 ||
+       t[6].rank!=2 || t[6].shape[1]!=512 || t[6].stride[1]!=1 ||
+       t[7].shape[0]<n) return RAD_E_INVAL;
     if(n<1 || n>2048 || t[1].dtype!=RAD_U8 || t[1].rank!=4 ||
        t[1].shape[1]!=1 || t[1].shape[2]!=4 || t[1].stride[0]!=width*4 ||
        t[0].stride[0]!=2048 || t[7].stride[0]!=2048 || t[0].dtype!=RAD_BF16 ||
@@ -401,15 +407,20 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     auto r=qsa_args(*call);
     int sp=r4d_decode_splits(&r,16);
     if(auto env=std::getenv("RADIANCE_SEAL_SPLITS")) {
-        int override_sp=std::atoi(env);
-        if(override_sp<1 || override_sp>64) return RAD_E_INVAL;
-        sp=min(override_sp,max(1,4096/n));
+        char *end=nullptr;
+        long override_sp=std::strtol(env,&end,10);
+        if(*end || override_sp<1 || override_sp>64 || n*override_sp>4096) return RAD_E_INVAL;
+        sp=int(override_sp);
     }
     if(!call->scratch || call->scratch_bytes<r4d_decode_scratch(&r,sp,options)) return RAD_E_SCRATCH;
     auto s=(hipStream_t)stream;
     sealwmma::Pages b{(const int*)t[4].data,(const int*)t[5].data,(const uint16_t*)t[6].data,
                       int(t[1].shape[0]),int(t[6].shape[0]/2)-2240,
                       std::getenv("RADIANCE_SEAL_MEAN_PLANE")==nullptr};
+    bool shared=std::getenv("RADIANCE_SEAL_LDS_MEAN");
+    bool split=std::getenv("RADIANCE_SEAL_MEAN_SPLIT");
+    bool pair=std::getenv("RADIANCE_SEAL_PAIR");
+    if((shared && split) || (pair && (shared || split || !b.striped))) return RAD_E_INVAL;
     if(std::getenv("RADIANCE_SEAL_GROUP_PAGES")) {
         long used=r4d_decode_scratch(&r,sp,options);
         if(call->scratch_bytes<used+int64_t(n)*513*4) return RAD_E_SCRATCH;
@@ -421,16 +432,16 @@ extern "C" int seal_attend(const RadArgs* call, RadStream stream) {
     auto run=[&](auto W) {
         constexpr int w=decltype(W)::value;
         if constexpr(w!=261) {
-            if(std::getenv("RADIANCE_SEAL_MEAN_SPLIT")) {
+            if(split) {
                 hipLaunchKernelGGL((sealwmma::selected_wmma<w,2>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
                 return;
             }
-            if(std::getenv("RADIANCE_SEAL_LDS_MEAN")) {
+            if(shared) {
                 hipLaunchKernelGGL((sealwmma::selected_wmma<w,true>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
                 return;
             }
         }
-        if(b.striped && std::getenv("RADIANCE_SEAL_PAIR")) {
+        if(pair) {
             if(b.tail==256)
                 hipLaunchKernelGGL((sealwmma::selected_wmma<w,0,256>),dim3(sp,1,n),dim3(32),0,s,r,b,sp);
             else

@@ -1,8 +1,9 @@
 #include <cstdlib>
 #include <cstring>
 #include "rad_abi.h"
-extern "C" int seal_attend_slow(const RadArgs *, RadStream);
 #include "rad_abi_layout.h"
+
+extern "C" int seal_attend_slow(const RadArgs *, RadStream);
 
 extern "C" int seal_store(const RadArgs *, RadStream);
 extern "C" int seal_attend(const RadArgs *, RadStream);
